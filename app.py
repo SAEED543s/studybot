@@ -1,0 +1,372 @@
+"""StudyBot - run with:  streamlit run app.py
+
+Free for visitors: no API key needed. The server chains many free open-model providers and fails over
+automatically when one hits its limit (see studybot/router.py).
+"""
+import hashlib
+import hmac
+import json
+import os
+import time
+import uuid
+from pathlib import Path
+
+import streamlit as st
+
+from studybot import pipeline as P
+from studybot.exporter import to_anki_csv, to_json, to_markdown
+from studybot.llm import FatalLLMError
+from studybot.pdf_reader import Section
+from studybot.readers import SUPPORTED_EXT, read_any
+from studybot.router import PROVIDERS, BusyError, build_router
+from studybot.srs import Tracker
+
+PIPE_VERSION = "3"            # bump when the pipeline changes so old cached packs are not reused
+LETTERS = "ABCD"
+
+st.set_page_config(page_title="StudyBot", page_icon="📚", layout="wide")
+st.markdown("<style>.block-container{padding-top:1.5rem}</style>", unsafe_allow_html=True)
+
+
+def cfg(name: str, default: str = "") -> str:
+    """Setting from the environment, then from Streamlit secrets. Never sent to the browser."""
+    v = os.getenv(name)
+    if v:
+        return v
+    try:
+        return str(st.secrets.get(name, default))
+    except Exception:
+        return default
+
+
+def cfg_int(name: str, default: int) -> int:
+    try:
+        return int(cfg(name, str(default)))
+    except ValueError:
+        return default
+
+
+DATA = Path(cfg("STUDYBOT_DATA", "."))
+CACHE = DATA / ".cache"
+CACHE.mkdir(parents=True, exist_ok=True)
+APP_PASSWORD = cfg("APP_PASSWORD")                       # optional: leave empty for a fully open site
+VISITOR_RUNS = cfg_int("VISITOR_DAILY_RUNS", 5)          # fresh (non-cached) generations per visitor per day
+GLOBAL_RUNS = cfg_int("GLOBAL_DAILY_RUNS", 300)          # protects the shared free quota
+MAX_PAGES = cfg_int("MAX_PAGES", 400)
+MAX_SECTIONS = cfg_int("MAX_SECTIONS", 25)
+
+_ENV_NAMES = ([v[1] for v in PROVIDERS.values()] + [f"{p.upper()}_{x}" for p in PROVIDERS for x in ("MODELS", "BASE_URL")]
+              + ["PROVIDER_ORDER", "ALLOW_PAID_FALLBACK", "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL", "OPENAI_API_KEY",
+                 "OPENAI_MODEL", "OPENAI_BASE_URL"])
+
+
+@st.cache_resource(ttl=6 * 3600)           # re-discover models every 6 h (model lists change)
+def get_router():
+    return build_router({n: cfg(n) for n in _ENV_NAMES if cfg(n)}, per_provider=cfg_int("MODELS_PER_PROVIDER", 4))
+
+
+@st.cache_resource
+def tracker() -> Tracker:
+    DATA.mkdir(parents=True, exist_ok=True)
+    return Tracker(DATA / "studybot.db")
+
+
+@st.cache_resource
+def _cleanup_cache(days: int = 30) -> bool:
+    cutoff = time.time() - days * 86400
+    for f in CACHE.glob("*.json"):
+        try:
+            if f.stat().st_mtime < cutoff:
+                f.unlink()
+        except OSError:
+            pass
+    return True
+
+
+@st.cache_data(show_spinner="Reading file…", max_entries=30)
+def read_cached(name: str, raw: bytes, max_pages: int, use_vision: bool):
+    vision = get_router().describe_image if use_vision else None
+    return read_any(name, raw, max_pages, vision)
+
+
+def visitor_id() -> str:
+    """Best-effort visitor identity for fair-use limits (IP if available, else this browser session)."""
+    try:
+        fwd = st.context.headers.get("X-Forwarded-For", "")
+        ip = fwd.split(",")[0].strip() or getattr(st.context, "ip_address", None)
+        if ip:
+            return hashlib.sha256(ip.encode()).hexdigest()[:16]
+    except Exception:
+        pass
+    return st.session_state["uid"]
+
+
+def loc(s: dict) -> str:
+    a, b = s["pages"]
+    u = s.get("unit", "p.")
+    return f"{u}{a}–{b}" if u.endswith(".") else f"{u} {a}–{b}"
+
+
+_cleanup_cache()
+
+# ------------------------------------------------------------------ optional access-code gate
+if APP_PASSWORD and not st.session_state.get("authed"):
+    st.title("📚 StudyBot")
+    code = st.text_input("Access code", type="password")
+    if code:
+        if hmac.compare_digest(code.encode(), APP_PASSWORD.encode()):
+            st.session_state["authed"] = True
+            st.rerun()
+        else:
+            st.error("Wrong access code.")
+    st.stop()
+
+# ------------------------------------------------------------------ sidebar
+uid = st.session_state.setdefault("uid", uuid.uuid4().hex[:12])
+router = get_router()
+sections: list[Section] = []
+with st.sidebar:
+    st.title("📚 StudyBot")
+    st.caption("Free · no sign-up · no API key")
+    c1, c2, c3 = st.columns(3)
+    n_mcq = c1.number_input("MCQ", 1, 12, 5, help="MCQs per section")
+    n_open = c2.number_input("Open", 0, 4, 2, help="Open questions per section")
+    n_tf = c3.number_input("T/F", 0, 4, 2, help="True/false per section")
+    profile = st.text_input("Your name (optional)", help="Type the same name next time to keep your practice "
+                            "progress. Empty = progress lasts only for this browser tab.").strip().lower()
+    files = st.file_uploader("📄 Study files (any type)", type=SUPPORTED_EXT, accept_multiple_files=True,
+                             help="PDF, Word, PowerPoint, Excel/CSV, text/Markdown/HTML, images (OCR), or a ZIP of these.")
+    exams = st.file_uploader("📝 Past exams (optional – teaches the doctor's style)",
+                             type=["pdf", "txt", "md", "docx"], accept_multiple_files=True)
+
+    for f in files or []:
+        try:
+            secs, info = read_cached(f.name, f.getvalue(), MAX_PAGES, router.has_vision())
+        except ValueError as e:
+            st.error(f"{f.name}: {e}")
+            continue
+        except Exception as e:
+            st.error(f"{f.name}: could not read this file ({e})")
+            continue
+        sections += secs
+        for n in info.get("notes", []):
+            st.warning(n)
+        if info["scanned_pages"]:
+            st.warning(f"{f.name}: {info['scanned_pages']} scanned page(s)/image(s) read with OCR – check quality.")
+        if info["empty_pages"] and info.get("kind") != "image":
+            st.warning(f"{f.name}: {info['empty_pages']} page(s)/slide(s) had no readable text and were skipped.")
+        if info["truncated"]:
+            st.warning(f"{f.name}: only the first {MAX_PAGES} of {info['pages']} pages were read.")
+        if not secs and info.get("kind") != "image":
+            st.warning(f"{f.name}: nothing readable was found.")
+    n_sec = min(len(sections), MAX_SECTIONS)
+    for i, s in enumerate(sections):
+        s.index = i
+    if sections:
+        if len(sections) > n_sec:
+            st.warning(f"Found {len(sections)} sections – this free site processes the first {n_sec}. "
+                       f"Split the file to cover the rest.")
+        st.caption(f"{n_sec} section(s) → about {3 * n_sec + 2} free model calls. Large files can take a few minutes.")
+    ready = router.ready_count()
+    go = st.button("🚀 Generate study pack", type="primary", width="stretch",
+                   disabled=not (sections and router.backends))
+    with st.expander("🤖 AI models status"):
+        if not router.backends:
+            st.error("No AI provider is configured on this server (the site owner must add at least one free API key).")
+        else:
+            st.caption(f"{ready} of {len(router.backends)} models ready. If one hits its free limit the next one takes over.")
+            st.dataframe(router.status(), hide_index=True, width="stretch")
+    st.caption("🔒 Your file is sent to third-party AI providers to be processed. Don't upload confidential material.")
+
+
+def exam_text_from(uploads) -> str:
+    out = []
+    for f in uploads or []:
+        try:
+            secs, _ = read_cached(f.name, f.getvalue(), MAX_PAGES, False)
+            out.append("\n".join(s.text for s in secs))
+        except Exception:
+            st.warning(f"Could not read past exam '{f.name}' – ignored.")
+    return "\n\n".join(out)
+
+
+def build() -> dict:
+    todo = sections[:n_sec]
+    exam_text = exam_text_from(exams)
+    h = hashlib.sha256()
+    for f in files:
+        h.update(f.getvalue())
+    h.update(exam_text.encode())
+    h.update(f"{PIPE_VERSION}|{n_mcq}|{n_open}|{n_tf}|{n_sec}".encode())
+    key = h.hexdigest()[:16]
+    cached = CACHE / f"{key}.json"
+    if cached.exists():
+        try:
+            res = json.loads(cached.read_text("utf-8"))
+            st.toast("Loaded instantly from cache 🎉")
+            return res | {"_key": key}
+        except (OSError, ValueError):
+            pass                                   # corrupt cache file: just regenerate
+    who, T = visitor_id(), tracker()
+    if T.runs_today(who) >= VISITOR_RUNS:
+        raise BusyError(f"You've used your {VISITOR_RUNS} free generations for today. Come back tomorrow "
+                        f"(previously generated packs still load instantly).")
+    if T.runs_today() >= GLOBAL_RUNS:
+        raise BusyError("The site reached today's free capacity. Please come back tomorrow.")
+    bar = st.progress(0.0, text="Starting…")
+    try:
+        res = P.run(router, todo, lang="en", n_mcq=n_mcq, n_open=n_open, n_tf=n_tf, exam_text=exam_text, workers=3,
+                    progress=lambda p, m: bar.progress(min(p, 1.0), text=m))
+    finally:
+        bar.empty()
+    T.add_run(who)
+    cached.write_text(json.dumps(res, ensure_ascii=False), "utf-8")
+    res["_key"] = key
+    return res
+
+
+if go:
+    try:
+        with st.spinner("Working… (free models can be slow; you can leave this tab open)"):
+            res_new = build()
+        st.session_state["res"] = res_new
+        st.session_state["doc"] = f"{profile or uid}:{res_new['_key']}"
+        tracker().load_questions(st.session_state["doc"], res_new["questions"])
+        st.session_state.pop("batch", None)
+        st.session_state.pop("graded", None)
+    except BusyError as e:
+        st.warning(f"⏳ {e}")
+    except FatalLLMError as e:
+        st.error(f"Could not reach the AI models: {e}")
+    except Exception as e:
+        st.error(f"Failed: {e}")
+
+res = st.session_state.get("res")
+if not res:
+    st.header("Upload a study file, then press Generate")
+    st.markdown("""
+**What you get**
+- Layered summaries + cheat-sheet (formulas / definitions) + concept map
+- MCQs, true/false and **expected exam questions with model answers**
+- Every question carries a **verbatim quote from your file** (checked in code). MCQ and true/false are also re-solved
+  blind by a *different* AI model and rejected if it disagrees
+- Upload past exams → the app imitates the doctor's style and ranks topics by likelihood
+- Practice mode with spaced repetition that targets your weak concepts
+
+**Works with:** PDF · Word · PowerPoint · Excel/CSV · text/Markdown/HTML · images (OCR) · ZIP of these
+
+⚠️ AI can still make mistakes – use the quote shown under each question to double-check before relying on it.""")
+    st.stop()
+
+m = res["meta"]
+k1, k2, k3, k4 = st.columns(4)
+k1.metric("Sections", m["sections"]); k2.metric("Verified questions", m["accepted"])
+k3.metric("Rejected by verifier", m["rejected"], help="Hallucinated, ambiguous or wrongly-keyed questions removed")
+k4.metric("Exam style learned", "Yes" if m["had_exam_style"] else "No")
+used = sorted({x for q in res["questions"] + res["rejected"] for x in (q.get("gen_model"), q.get("solver_model")) if x})
+if used:
+    st.caption("Models used: " + ", ".join(used))
+if m.get("errors"):
+    with st.expander(f"⚠️ {len(m['errors'])} step(s) failed and were skipped"):
+        for e in m["errors"]:
+            st.markdown(f"- {e}")
+
+tabs = st.tabs(["📝 Summary", "🗺️ Concept map", "🎯 Likely topics", "❓ Expected questions",
+                "✅ Practice (SRS)", "📋 All MCQs", "⬇️ Export"])
+
+with tabs[0]:
+    st.subheader("Overview"); st.write(res["overall"]["overview"])
+    st.subheader("Must-remember")
+    for t in res["overall"]["key_takeaways"]:
+        st.markdown(f"- {t}")
+    if res["overall"]["revision_order"]:
+        st.caption("Suggested revision order: " + " → ".join(res["overall"]["revision_order"]))
+    for s in res["sections"]:
+        with st.expander(f"{s['title']}  ({loc(s)})"):
+            st.markdown(f"**{s['summary_short']}**")
+            for p in s["summary_points"]: st.markdown(f"- {p}")
+            if s["common_mistakes"]:
+                st.warning("Common mistakes:\n" + "\n".join(f"- {x}" for x in s["common_mistakes"]))
+    st.subheader("Cheat sheet")
+    a, b = st.columns(2)
+    with a:
+        st.markdown("**Formulas**")
+        for f in res["cheat_sheet"]["formulas"]: st.markdown(f"**{f['term']}**"); st.code(f["formula"], language=None)
+    with b:
+        st.markdown("**Definitions**")
+        for d in res["cheat_sheet"]["definitions"][:40]: st.markdown(f"- **{d['term']}**: {d['text']}")
+
+with tabs[1]:
+    st.graphviz_chart(res["graph_dot"], width="stretch")
+    st.caption("Darker orange = more examinable.")
+
+with tabs[2]:
+    st.caption("Score = 45% importance + 25% coverage across the file + 30% frequency in past exams (if provided).")
+    for t in res["topics"][:25]:
+        st.progress(min(1.0, t["score"]), text=f"{t['concept']} — {t['score']:.2f}"
+                    + (f"  (exam signal {t['exam_signal']:.2f})" if res["meta"]["had_exam_style"] else ""))
+
+with tabs[3]:
+    if not res["expected"]:
+        st.info("No open questions were generated/verified. Raise 'Open' in the sidebar and regenerate.")
+    st.caption("Open questions are checked against your file with a quote only – read the model answer critically.")
+    for i, q in enumerate(res["expected"], 1):
+        with st.expander(f"Q{i}. {q['question']}   · {q['type']} · {q['bloom']} · likelihood {q['topic_score']:.2f}"):
+            st.markdown("**Model answer**"); st.write(q.get("model_answer", ""))
+            if q.get("marking_points"): st.markdown("**Marking points**\n" + "\n".join(f"- {x}" for x in q["marking_points"]))
+            st.caption(f"Why it may come: {q.get('likelihood_reason', '')}")
+            st.info(f"📖 Evidence from your file: “{q['evidence']}”")
+
+with tabs[4]:
+    doc = st.session_state["doc"]; T = tracker()
+    cA, cB = st.columns([3, 1])
+    if cB.button("🔄 New batch") or "batch" not in st.session_state:
+        st.session_state["batch"] = T.next_batch(doc, 10); st.session_state.pop("graded", None)
+    batch = st.session_state["batch"]
+    if not batch:
+        cA.success("Nothing due right now – come back later 🎉")
+    graded = st.session_state.get("graded")
+    with st.form("practice"):
+        picks = {}
+        for i, q in enumerate(batch, 1):
+            st.markdown(f"**{i}. {q['question']}**")
+            if q["type"] == "mcq":
+                picks[q["id"]] = st.radio(f"q{i}", range(4), index=None, key=f"p{doc}{q['id']}", label_visibility="collapsed",
+                                          format_func=lambda j, q=q: f"{LETTERS[j]}. {q['options'][j]['text']}")
+            else:
+                picks[q["id"]] = st.radio(f"q{i}", [True, False], index=None, key=f"p{doc}{q['id']}", label_visibility="collapsed")
+            if graded and q["id"] in graded:
+                ok, pick = graded[q["id"]]
+                (st.success if ok else st.error)("Correct ✅" if ok else "Wrong ❌")
+                if q["type"] == "mcq":
+                    if not ok and pick is not None: st.caption(f"Why your pick is wrong: {q['options'][pick].get('why_wrong') or '—'}")
+                    st.caption(f"Answer {LETTERS[q['answer_index']]} — {q['explanation']}")
+                else:
+                    st.caption(f"Answer {q.get('answer_bool')} — {q.get('explanation', '')}")
+                st.caption(f"📖 “{q['evidence']}”")
+        if st.form_submit_button("Submit answers") and batch:
+            graded = dict(st.session_state.get("graded") or {})
+            for q in batch:
+                pick = picks.get(q["id"])
+                if pick is None or q["id"] in graded: continue          # unanswered, or already counted
+                ok = (pick == q["answer_index"]) if q["type"] == "mcq" else (pick == q.get("answer_bool"))
+                graded[q["id"]] = (ok, pick if q["type"] == "mcq" else None); T.record(doc, q["id"], ok)
+            st.session_state["graded"] = graded; st.rerun()
+    weak = T.weak_concepts(doc)
+    if weak:
+        st.subheader("Your weakest concepts")
+        for w in weak[:8]: st.progress(w["accuracy"], text=f"{w['concept']} — {w['accuracy']*100:.0f}% ({w['attempts']} tries)")
+
+with tabs[5]:
+    for i, q in enumerate([q for q in res["questions"] if q["type"] == "mcq"], 1):
+        with st.expander(f"{i}. {q['question']}  · confidence {q['confidence']:.2f}"):
+            for j, o in enumerate(q["options"]):
+                st.markdown(("✅ " if j == q["answer_index"] else "▫️ ") + f"{LETTERS[j]}. {o['text']}")
+            st.caption(q["explanation"]); st.info(f"📖 “{q['evidence']}”")
+    with st.expander(f"🚫 Rejected by verifier ({len(res['rejected'])})"):
+        for q in res["rejected"]: st.markdown(f"- {q['question']} — `{', '.join(q['flags'])}`")
+
+with tabs[6]:
+    st.download_button("Markdown revision pack", to_markdown(res), "study_pack.md", mime="text/markdown")
+    st.download_button("Anki CSV (import into Anki)", to_anki_csv(res), "anki_cards.csv", mime="text/csv")
+    st.download_button("Raw JSON", to_json(res), "study_pack.json", mime="application/json")
