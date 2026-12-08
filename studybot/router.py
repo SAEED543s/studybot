@@ -118,6 +118,7 @@ class RouterLLM:
         self.tl = threading.local()
         self.calls = 0
         self.client = httpx.Client(timeout=timeout)
+        self.report: list[str] = []
 
     # ------------------------------------------------------------------ introspection
     @property
@@ -321,6 +322,7 @@ def build_router(env: dict | None = None, per_provider: int = 4) -> RouterLLM:
     env = dict(os.environ if env is None else env)
     order = [p.strip().lower() for p in env.get("PROVIDER_ORDER", ",".join(DEFAULT_ORDER)).split(",") if p.strip()]
     backends: list[Backend] = []
+    report: list[str] = []
     with httpx.Client() as client:
         for prov in order:
             if prov not in PROVIDERS:
@@ -328,6 +330,7 @@ def build_router(env: dict | None = None, per_provider: int = 4) -> RouterLLM:
             default_base, key_var = PROVIDERS[prov]
             key = env.get(key_var, "").strip()
             if not key:
+                report.append(f"{prov}: no key set")
                 continue
             base = env.get(f"{prov.upper()}_BASE_URL", default_base).rstrip("/")
             pinned = [m.strip() for m in env.get(f"{prov.upper()}_MODELS", "").split(",") if m.strip()]
@@ -336,7 +339,10 @@ def build_router(env: dict | None = None, per_provider: int = 4) -> RouterLLM:
                     discover_models(prov, base, key, per_provider, client)
             except Exception as e:                              # provider down at startup: skip it
                 log.warning("discovery failed for %s: %s", prov, e)
+                code = getattr(getattr(e, "response", None), "status_code", None)
+                report.append(f"{prov}: key rejected or provider unreachable ({'HTTP ' + str(code) if code else type(e).__name__})")
                 continue
+            report.append(f"{prov}: {len(models[:per_provider])} model(s) found" if models else f"{prov}: key OK but no usable model found")
             backends += [Backend(prov, m, base, key, vision=v) for m, v in models[:per_provider]]
     if env.get("ALLOW_PAID_FALLBACK") == "1":
         if env.get("ANTHROPIC_API_KEY"):
@@ -345,4 +351,6 @@ def build_router(env: dict | None = None, per_provider: int = 4) -> RouterLLM:
         if env.get("OPENAI_API_KEY") and env.get("OPENAI_MODEL"):
             backends.append(Backend("openai", env["OPENAI_MODEL"], env.get("OPENAI_BASE_URL", "https://api.openai.com/v1"),
                                     env["OPENAI_API_KEY"], vision=True))
-    return RouterLLM(backends)
+    r = RouterLLM(backends)
+    r.report = report
+    return r
