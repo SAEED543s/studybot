@@ -173,13 +173,13 @@ with st.sidebar:
     with st.expander("🤖 AI models status"):
         if not router.backends:
             st.error("No AI provider is available on this server.")
-            for line in router.report:
+            for line in getattr(router, "report", []):
                 st.caption("• " + line)
             st.caption("Site owner: check the keys in Settings → Secrets, then Reboot app.")
         else:
             st.caption(f"{ready} of {len(router.backends)} models ready. If one hits its free limit the next one takes over.")
             st.dataframe(router.status(), hide_index=True, width="stretch")
-            for line in router.report:
+            for line in getattr(router, "report", []):
                 st.caption("• " + line)
     st.caption("🔒 Your file is sent to third-party AI providers to be processed. Don't upload confidential material.")
 
