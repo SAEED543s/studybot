@@ -1,5 +1,9 @@
 # StudyBot — upload any study file, get a verified summary, expected questions and MCQs
 
+<img src="assets/presenting.jpg" alt="Saeed Ismail presenting" width="320">
+
+Built by **Saeed Ismail**, Mechatronics Engineering.
+
 Free for everyone: no sign-up, no API key. The server chains many free open-model providers and fails over
 automatically, so the site keeps working when one hits its limit.
 
@@ -42,7 +46,7 @@ Mount a volume on `/data` to keep SRS progress, fair-use counters and the result
 - A model that returns 429/quota/5xx/timeouts is put on cooldown (exponential backoff); the next model answers.
   Bad keys disable the whole provider; bad JSON / truncated answers move to the next model.
 - Paid providers are used only if `ALLOW_PAID_FALLBACK=1` and you add a key. Consumer chat subscriptions
-  (Claude.ai, ChatGPT) cannot be used as an API.
+  (consumer chat apps such as ChatGPT) cannot be used as an API.
 - If every model is busy the visitor sees "try again in a few minutes" instead of low-quality output.
 
 ## How accuracy is enforced (same for every model)
