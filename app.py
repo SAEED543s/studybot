@@ -7,6 +7,8 @@ import hashlib
 import hmac
 import json
 import os
+import re
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -16,6 +18,7 @@ import streamlit.components.v1 as components
 
 from studybot import pipeline as P
 from studybot import report as RP
+from studybot import research
 from studybot import theme
 from studybot.audio import is_media, transcribe_media
 from studybot.exporter import to_anki_csv, to_json, to_markdown
@@ -60,11 +63,13 @@ VISITOR_RUNS = cfg_int("VISITOR_DAILY_RUNS", 5)          # fresh (non-cached) ge
 GLOBAL_RUNS = cfg_int("GLOBAL_DAILY_RUNS", 300)          # protects the shared free quota
 MAX_PAGES = cfg_int("MAX_PAGES", 400)
 MAX_SECTIONS = cfg_int("MAX_SECTIONS", 25)
+ASK_DAILY = cfg_int("ASK_DAILY", 30)                       # research questions per visitor per day
+MAX_CONCURRENT = cfg_int("MAX_CONCURRENT_RUNS", 3)       # generations running at the same time on this server
 MAX_AUDIO_MIN = cfg_int("MAX_AUDIO_MIN", 90)             # minutes of audio/video transcribed per generation
 
 _ENV_NAMES = ([v[1] for v in PROVIDERS.values()] + [f"{p.upper()}_{x}" for p in PROVIDERS for x in ("MODELS", "BASE_URL")]
               + ["PROVIDER_ORDER", "ALLOW_PAID_FALLBACK", "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL", "OPENAI_API_KEY",
-                 "OPENAI_MODEL", "OPENAI_BASE_URL", "CUSTOM_PROVIDERS", "ENABLE_KEYLESS_PROVIDERS"])
+                 "OPENAI_MODEL", "OPENAI_BASE_URL", "CUSTOM_PROVIDERS", "ENABLE_KEYLESS_PROVIDERS", "TAVILY_API_KEY", "BRAVE_API_KEY"])
 
 
 @st.cache_resource(ttl=6 * 3600)           # re-discover models every 6 h (model lists change)
@@ -73,9 +78,23 @@ def get_router():
 
 
 @st.cache_resource
+def gate() -> threading.BoundedSemaphore:
+    return threading.BoundedSemaphore(MAX_CONCURRENT)
+
+
+_SECRET_LIKE = re.compile(r"(sk-[A-Za-z0-9_-]{6,}|nvapi-[A-Za-z0-9_-]{6,}|hf_[A-Za-z0-9]{6,}|gsk_[A-Za-z0-9]{6,}|AIza[A-Za-z0-9_-]{10,}|"
+                          r"mstrl_[A-Za-z0-9_-]{6,}|Bearer\s+[A-Za-z0-9._-]{8,}|[A-Za-z0-9_-]{32,})")
+
+
+def redact(msg) -> str:
+    """Provider error text can echo (part of) an API key; never show or log it."""
+    return _SECRET_LIKE.sub("[hidden]", str(msg))[:400]
+
+
+@st.cache_resource
 def tracker() -> Tracker:
     DATA.mkdir(parents=True, exist_ok=True)
-    return Tracker(DATA / "studybot.db")
+    return Tracker(DATA / "studybot.db", cfg("DATABASE_URL"))
 
 
 @st.cache_resource
@@ -112,11 +131,11 @@ def rtl_css(lang: str) -> None:
 
 def read_aloud(text: str, lang: str) -> None:
     """Free text-to-speech in the visitor's own browser (Web Speech API) - no server quota used."""
-    payload = json.dumps(text[:6000]).replace("</", "<\\/")
+    payload = json.dumps(text[:6000]).replace("<", "\\u003c").replace("\u2028", " ").replace("\u2029", " ")
     html_doc = (f"""
 <div style="font-family:sans-serif">
-<button id=p style="padding:6px 14px;border-radius:6px;border:1px solid #4a6fa5;background:#4a6fa5;color:#fff;cursor:pointer">🔊 Read aloud</button>
-<button id=s style="padding:6px 14px;border-radius:6px;border:1px solid #999;background:#fff;cursor:pointer">⏹ Stop</button>
+<button id=p style="padding:6px 14px;border-radius:6px;border:1px solid #4a6fa5;background:#4a6fa5;color:#fff;cursor:pointer">Read aloud</button>
+<button id=s style="padding:6px 14px;border-radius:6px;border:1px solid #999;background:#fff;cursor:pointer">Stop</button>
 <span id=m style="font-size:12px;color:#777;margin-inline-start:8px"></span></div>
 <script>
 const T={payload}, L={json.dumps(SPEECH_LANG.get(lang, "en-US"))}, m=document.getElementById('m');
@@ -140,7 +159,7 @@ def visitor_id() -> str:
     """Best-effort visitor identity for fair-use limits (IP if available, else this browser session)."""
     try:
         fwd = st.context.headers.get("X-Forwarded-For", "")
-        ip = fwd.split(",")[0].strip() or getattr(st.context, "ip_address", None)
+        ip = fwd.split(",")[-1].strip() or getattr(st.context, "ip_address", None)
         if ip:
             return hashlib.sha256(ip.encode()).hexdigest()[:16]
     except Exception:
@@ -158,7 +177,7 @@ _cleanup_cache()
 
 # ------------------------------------------------------------------ optional access-code gate
 if APP_PASSWORD and not st.session_state.get("authed"):
-    st.title("📚 StudyBot")
+    st.title("StudyBot")
     code = st.text_input("Access code", type="password")
     if code:
         if hmac.compare_digest(code.encode(), APP_PASSWORD.encode()):
@@ -181,10 +200,10 @@ with st.sidebar:
     n_tf = c3.number_input("T/F", 0, 4, 2, help="True/false per section")
     profile = st.text_input("Your name (optional)", help="Type the same name next time to keep your practice "
                             "progress. Empty = progress lasts only for this browser tab.").strip().lower()
-    files = st.file_uploader("📄 Study files (any type)", type=SUPPORTED_EXT, accept_multiple_files=True,
+    files = st.file_uploader("Study files (any type)", type=SUPPORTED_EXT, accept_multiple_files=True,
                              help="PDF, Word, PowerPoint, Excel/CSV, text/Markdown/HTML, images (OCR), a ZIP of these, "
                                   "or an audio/video lecture recording (it is transcribed when you press Generate).")
-    mic = st.audio_input("🎤 Or record your voice / the lecture") if router.has_asr() else None
+    mic = st.audio_input("Or record your voice / the lecture") if router.has_asr() else None
     exams = st.file_uploader("📝 Past exams (optional – teaches the doctor's style)",
                              type=["pdf", "txt", "md", "docx"], accept_multiple_files=True)
 
@@ -195,7 +214,7 @@ with st.sidebar:
                 st.error(f"{f.name}: audio/video needs a speech-to-text key (Groq, Gemini or Hugging Face) on this server.")
             else:
                 media.append((f.name, f.getvalue()))
-                st.caption(f"🎙️ {f.name} – will be transcribed when you press Generate")
+                st.caption(f"{f.name} – will be transcribed when you press Generate")
             continue
         try:
             secs, info = read_cached(f.name, f.getvalue(), MAX_PAGES, router.has_vision())
@@ -227,7 +246,7 @@ with st.sidebar:
                        f"Split the file to cover the rest.")
         st.caption(f"{n_sec} section(s) → about {3 * n_sec + 2} free model calls. Large files can take a few minutes.")
     ready = router.ready_count()
-    go = st.button("🚀 Generate study pack", type="primary", width="stretch",
+    go = st.button("Generate study pack", type="primary", width="stretch",
                    disabled=not ((sections or media) and router.backends))
     with st.expander("🤖 AI models status"):
         if not router.backends:
@@ -256,9 +275,9 @@ def exam_text_from(uploads) -> str:
 
 @st.dialog("How do you want your study pack?")
 def options_dialog():
-    lang = st.radio("🌍 Language", list(LANG_CHOICES), format_func=LANG_CHOICES.get, index=0)
-    style = st.radio("🧩 Summary style", list(STYLE_CHOICES), format_func=STYLE_CHOICES.get, index=0)
-    out = st.multiselect("📦 Deliver as", ["On screen", "PDF", "Word"], default=["On screen"],
+    lang = st.radio("Language", list(LANG_CHOICES), format_func=LANG_CHOICES.get, index=0)
+    style = st.radio("Summary style", list(STYLE_CHOICES), format_func=STYLE_CHOICES.get, index=0)
+    out = st.multiselect("Deliver as", ["On screen", "PDF", "Word"], default=["On screen"],
                          help="On-screen always works; PDF and Word are made after generation in the Export tab.")
     st.caption("Technical terms stay in English in the Arabic options. Quotes from your file are never translated.")
     if st.button("Start", type="primary", width="stretch"):
@@ -300,7 +319,7 @@ def build() -> dict:
     if cached.exists():
         try:
             res = json.loads(cached.read_text("utf-8"))
-            st.toast("Loaded instantly from cache 🎉")
+            st.toast("Loaded from cache")
             return res | {"_key": key}
         except (OSError, ValueError):
             pass                                   # corrupt cache file: just regenerate
@@ -311,6 +330,15 @@ def build() -> dict:
     if T.runs_today() >= GLOBAL_RUNS:
         raise BusyError("The site reached today's free capacity. Please come back tomorrow.")
     bar = st.progress(0.0, text="Starting…")
+    g, waited = gate(), 0
+    while not g.acquire(timeout=2):                       # at most MAX_CONCURRENT generations at once; others queue briefly
+        waited += 2
+        bar.progress(0.01, text=f"Busy right now – you're in the queue ({waited}s)…")
+        if waited >= 150:
+            bar.empty()
+            raise BusyError("Many people are generating packs right now. Please try again in a couple of minutes.")
+    T.add_run(who)                                        # reserve the slot first so parallel tabs can't exceed the limit
+    ok = False
     try:
         todo = sections[:n_sec]
         if media:
@@ -321,12 +349,62 @@ def build() -> dict:
             raise ValueError("No readable text was found in your files or recordings.")
         res = P.run(router, todo, lang=lang, n_mcq=n_mcq, n_open=n_open, n_tf=n_tf, exam_text=exam_text, workers=8,
                     visual=visual, progress=lambda p, m: bar.progress(min(max(p, 0.1), 1.0), text=m))
+        ok = True
     finally:
+        g.release()
         bar.empty()
-    T.add_run(who)
+        if not ok:
+            T.refund(who)                                 # a failed run must not cost the visitor a generation
     cached.write_text(json.dumps(res, ensure_ascii=False), "utf-8")
     res["_key"] = key
     return res
+
+
+def ask_panel(kp: str, lang: str | None = None) -> None:
+    """Explain something using the student's file plus Wikipedia / arXiv / OpenAlex; every link comes from a search API."""
+    st.subheader("Ask a question")
+    st.caption("Stuck on a term, a formula or a page? Ask here. The answer uses your uploaded file and the open web "
+               "(Wikipedia, research papers) and links every source it used.")
+    with st.form(f"{kp}_form", border=False):               # a form submits the typed text together with the click
+        q = st.text_area("Your question", key=f"{kp}_q", max_chars=600, height=90,
+                         placeholder="e.g. What is a membership function, and where does it come from?")
+        lg = lang or st.radio("Answer language", list(LANG_CHOICES), format_func=LANG_CHOICES.get, key=f"{kp}_lang",
+                              horizontal=True)
+        sent = st.form_submit_button("Search and explain", type="primary")
+    if sent and not q.strip():
+        st.info("Type your question first.")
+    elif sent and not router.backends:
+        st.warning("No AI models are available right now. Please try again later.")
+    elif sent:
+        who, T = "ask:" + visitor_id(), tracker()
+        if T.runs_today(who) >= ASK_DAILY:
+            st.warning(f"You've used today's {ASK_DAILY} questions. Come back tomorrow.")
+        else:
+            T.add_run(who)
+            try:
+                with st.spinner("Reading your file and searching the web…"):
+                    st.session_state[f"{kp}_out"] = research.answer(
+                        router, q, sections, lg, {n: cfg(n) for n in ("TAVILY_API_KEY", "BRAVE_API_KEY") if cfg(n)})
+            except BusyError as e:
+                T.refund(who)
+                st.warning(f"{e}")
+            except Exception as e:
+                T.refund(who)
+                st.error(f"Could not answer: {redact(e)}")
+    out = st.session_state.get(f"{kp}_out")
+    if out:
+        st.markdown(out["answer"])
+        if not out["grounded"]:
+            st.caption("No source supported this answer. Treat it with caution.")
+        links = out["used"] + out["more"]
+        if links:
+            st.markdown("**Sources**")
+            for x in links:
+                t = x["title"].replace("[", "(").replace("]", ")")
+                meta = " · ".join(v for v in (x.get("authors"), x.get("year"), x.get("venue"), x["kind"]) if v)
+                st.markdown(f"{x['n']}. [{t}]({x['url']})  \n<small>{meta}</small>", unsafe_allow_html=False)
+        if out["followups"]:
+            st.caption("You could also ask: " + " · ".join(out["followups"]))
 
 
 if go:
@@ -345,11 +423,11 @@ if st.session_state.pop("run", False):
         st.session_state.pop("graded", None)
         st.rerun()                                   # restart in the "results" world (new background + transition)
     except BusyError as e:
-        st.warning(f"⏳ {e}")
+        st.warning(str(e))
     except FatalLLMError as e:
         st.error(f"Could not reach the AI models: {e}")
     except Exception as e:
-        st.error(f"Failed: {type(e).__name__}: {e}")
+        st.error(f"Failed: {type(e).__name__}: {redact(e)}")
     finally:
         panel.empty()
 
@@ -373,7 +451,8 @@ if not res:
 
 **Works with:** PDF · Word · PowerPoint · Excel/CSV · text/Markdown/HTML · images (OCR) · audio/video · ZIP of these
 
-⚠️ AI can still make mistakes – use the quote shown under each question to double-check before relying on it.""")
+Generated study material can contain mistakes. Check the quote under each question before relying on it.""")
+    ask_panel("land")
     st.stop()
 
 m = res["meta"]
@@ -388,12 +467,12 @@ used = sorted({x for q in res["questions"] + res["rejected"] for x in (q.get("ge
 if used:
     st.caption("Models used: " + ", ".join(used))
 if m.get("errors"):
-    with st.expander(f"⚠️ {len(m['errors'])} step(s) failed and were skipped"):
+    with st.expander(f"{len(m['errors'])} step(s) failed and were skipped"):
         for e in m["errors"]:
             st.markdown(f"- {e}")
 
-tabs = st.tabs(["📝 Summary", "🗺️ Concept map", "🎯 Likely topics", "❓ Expected questions",
-                "✅ Practice (SRS)", "📋 All MCQs", "⬇️ Export"])
+tabs = st.tabs(["Summary", "Concept map", "Likely topics", "Expected questions",
+                "Practice", "All MCQs", "Export", "Ask a question"])
 
 with tabs[0]:
     st.subheader("Overview"); st.write(res["overall"]["overview"])
@@ -470,7 +549,7 @@ with tabs[4]:
                 picks[q["id"]] = st.radio(f"q{i}", [True, False], index=None, key=f"p{doc}{q['id']}", label_visibility="collapsed")
             if graded and q["id"] in graded:
                 ok, pick = graded[q["id"]]
-                (st.success if ok else st.error)("Correct ✅" if ok else "Wrong ❌")
+                (st.success if ok else st.error)("Correct" if ok else "Wrong")
                 if q["type"] == "mcq":
                     if not ok and pick is not None: st.caption(f"Why your pick is wrong: {q['options'][pick].get('why_wrong') or '—'}")
                     st.caption(f"Answer {LETTERS[q['answer_index']]} — {q['explanation']}")
@@ -494,7 +573,7 @@ with tabs[5]:
     for i, q in enumerate([q for q in res["questions"] if q["type"] == "mcq"], 1):
         with st.expander(f"{i}. {q['question']}  · confidence {q['confidence']:.2f}"):
             for j, o in enumerate(q["options"]):
-                st.markdown(("✅ " if j == q["answer_index"] else "▫️ ") + f"{LETTERS[j]}. {o['text']}")
+                st.markdown(("Correct answer: " if j == q["answer_index"] else "") + f"{LETTERS[j]}. {o['text']}")
             st.caption(q["explanation"]); st.info(f"📖 “{q['evidence']}”")
     with st.expander(f"🚫 Rejected by verifier ({len(res['rejected'])})"):
         for q in res["rejected"]: st.markdown(f"- {q['question']} — `{', '.join(q['flags'])}`")
@@ -509,6 +588,9 @@ def make_docx(key: str, lang: str, _res: dict) -> bytes:
     return RP.to_docx(_res, lang)
 
 
+with tabs[7]:
+    ask_panel("res", rlang)
+
 with tabs[6]:
     want = (st.session_state.get("opts") or {}).get("out", ["On screen"])
     c1_, c2_ = st.columns(2)
@@ -518,7 +600,7 @@ with tabs[6]:
         with col:
             if label in want or st.session_state.get(f"want_{ext}"):
                 try:
-                    st.download_button(f"⬇️ {label} study pack", mk(res["_key"], rlang, res), f"study_pack.{ext}", mime=mime,
+                    st.download_button(f"{label} study pack", mk(res["_key"], rlang, res), f"study_pack.{ext}", mime=mime,
                                        type="primary")
                 except Exception as e:
                     st.error(f"{label} export failed: {e}")

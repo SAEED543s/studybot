@@ -1,6 +1,6 @@
 [server]
 headless = true
-maxUploadSize = 200
+maxUploadSize = 100
 enableXsrfProtection = true
 
 [browser]

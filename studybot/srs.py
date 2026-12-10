@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -11,26 +12,81 @@ DAY = 86400
 PRACTICE_TYPES = ("mcq", "true_false")
 
 
+def pg_sql(sql: str) -> str:
+    """Translate this module's SQLite-flavoured statements to PostgreSQL."""
+    sql = sql.replace("%", "%%").replace("?", "%s")       # literal % (LIKE) must be doubled for psycopg
+    m = re.match(r"\s*INSERT OR IGNORE INTO (.*)$", sql, re.S)
+    return f"INSERT INTO {m.group(1).rstrip()} ON CONFLICT DO NOTHING" if m else sql
+
+
+class _PG:
+    """Minimal sqlite3-like wrapper over one psycopg connection (Supabase / any Postgres), reconnecting on failure."""
+
+    def __init__(self, url: str):
+        self.url, self.conn = url, None
+        self._connect()
+
+    def _connect(self):
+        import psycopg
+        self.conn = psycopg.connect(self.url, connect_timeout=10, prepare_threshold=None)   # None: pooler-safe
+
+    def execute(self, sql: str, args: tuple = ()):
+        for attempt in (0, 1):
+            try:
+                cur = self.conn.cursor()
+                cur.execute(pg_sql(sql), args)
+                return cur
+            except Exception:
+                try:
+                    self.conn.rollback()
+                except Exception:
+                    pass
+                if attempt:
+                    raise
+                if getattr(self.conn, "closed", False):
+                    self._connect()
+
+    def commit(self):
+        self.conn.commit()
+
+
+SCHEMA = [
+    """CREATE TABLE IF NOT EXISTS cards(doc TEXT, qid TEXT, concept TEXT, data TEXT, ease REAL DEFAULT 2.5,
+       "interval" REAL DEFAULT 0, reps INTEGER DEFAULT 0, due REAL DEFAULT 0, PRIMARY KEY(doc, qid))""",
+    """CREATE TABLE IF NOT EXISTS stats(doc TEXT, concept TEXT, attempts INTEGER DEFAULT 0, correct INTEGER DEFAULT 0,
+       PRIMARY KEY(doc, concept))""",
+    """CREATE TABLE IF NOT EXISTS usage(day TEXT, who TEXT, runs INTEGER DEFAULT 0, PRIMARY KEY(day, who))""",
+]
+
+
 class Tracker:
-    def __init__(self, path: str | Path = "studybot.db"):
+    """SQLite by default (file on the server - lost when a free host redeploys). Set DATABASE_URL to a Postgres
+    connection string (e.g. a free Supabase project) to keep progress and usage forever; if it cannot connect we fall
+    back to SQLite and say so in `self.backend`."""
+
+    def __init__(self, path: str | Path = "studybot.db", database_url: str = ""):
         self.lock = threading.RLock()          # one shared connection, many Streamlit sessions
-        self.db = sqlite3.connect(str(path), check_same_thread=False)
+        self.backend = "sqlite"
+        self.db = None
+        if database_url:
+            try:
+                self.db = _PG(database_url)
+                self.backend = "postgres"
+            except Exception as e:             # driver missing / wrong URL / project paused
+                self.backend = f"sqlite (DATABASE_URL failed: {type(e).__name__})"
+        if self.db is None:
+            self.db = sqlite3.connect(str(path), check_same_thread=False)
         with self.lock:
-            self.db.executescript("""
-            CREATE TABLE IF NOT EXISTS cards(doc TEXT, qid TEXT, concept TEXT, data TEXT,
-                ease REAL DEFAULT 2.5, interval REAL DEFAULT 0, reps INTEGER DEFAULT 0,
-                due REAL DEFAULT 0, PRIMARY KEY(doc, qid));
-            CREATE TABLE IF NOT EXISTS stats(doc TEXT, concept TEXT, attempts INTEGER DEFAULT 0,
-                correct INTEGER DEFAULT 0, PRIMARY KEY(doc, concept));
-            CREATE TABLE IF NOT EXISTS usage(day TEXT, who TEXT, runs INTEGER DEFAULT 0, PRIMARY KEY(day, who));
-            """)
+            for stmt in SCHEMA:
+                self.db.execute(stmt)
+            self.db.commit()
 
     # -- fair-use guard: free model quota is shared by every visitor ---------------------------
     def runs_today(self, who: str | None = None) -> int:
         day = time.strftime("%Y-%m-%d", time.gmtime())
         with self.lock:
             if who is None:
-                r = self.db.execute("SELECT COALESCE(SUM(runs),0) FROM usage WHERE day=?", (day,)).fetchone()
+                r = self.db.execute("SELECT COALESCE(SUM(runs),0) FROM usage WHERE day=? AND who NOT LIKE 'ask:%'", (day,)).fetchone()
             else:
                 r = self.db.execute("SELECT runs FROM usage WHERE day=? AND who=?", (day, who)).fetchone()
         return r[0] if r else 0
@@ -40,6 +96,12 @@ class Tracker:
         with self.lock:
             self.db.execute("INSERT OR IGNORE INTO usage(day, who) VALUES(?,?)", (day, who))
             self.db.execute("UPDATE usage SET runs=runs+1 WHERE day=? AND who=?", (day, who))
+            self.db.commit()
+
+    def refund(self, who: str) -> None:
+        day = time.strftime("%Y-%m-%d", time.gmtime())
+        with self.lock:
+            self.db.execute("UPDATE usage SET runs=runs-1 WHERE day=? AND who=? AND runs>0", (day, who))
             self.db.commit()
 
     # -- cards ------------------------------------------------------------------------------
@@ -56,7 +118,7 @@ class Tracker:
         """SM-2 update. quality: 5 correct+confident, 4 correct+unsure, 1 wrong."""
         quality = (5 if confident else 4) if correct else 1
         with self.lock:
-            row = self.db.execute("SELECT ease, interval, reps, concept FROM cards WHERE doc=? AND qid=?",
+            row = self.db.execute("SELECT ease, \"interval\", reps, concept FROM cards WHERE doc=? AND qid=?",
                                   (doc, qid)).fetchone()
             if not row:
                 return
@@ -67,7 +129,7 @@ class Tracker:
                 reps += 1
                 interval = 1 if reps == 1 else 3 if reps == 2 else interval * ease
             ease = max(1.3, ease + 0.1 - (5 - quality) * (0.08 + (5 - quality) * 0.02))
-            self.db.execute("UPDATE cards SET ease=?, interval=?, reps=?, due=? WHERE doc=? AND qid=?",
+            self.db.execute("UPDATE cards SET ease=?, \"interval\"=?, reps=?, due=? WHERE doc=? AND qid=?",
                             (ease, interval, reps, time.time() + interval * DAY, doc, qid))
             self.db.execute("INSERT OR IGNORE INTO stats(doc,concept) VALUES(?,?)", (doc, concept))
             self.db.execute("UPDATE stats SET attempts=attempts+1, correct=correct+? WHERE doc=? AND concept=?",

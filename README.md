@@ -12,6 +12,10 @@ diagram understanding when a Gemini key is set) · ZIP of these · **audio/video
 (free speech-to-text: Groq Whisper → Gemini → Hugging Face Whisper). Not supported: old .doc/.ppt/.xls (re-save as the
 new format).
 
+**Ask a question:** type something you do not understand; the site reads the relevant part of your file, searches Wikipedia, arXiv and OpenAlex (papers, with DOI), and answers with numbered sources and real links. Optional `TAVILY_API_KEY` / `BRAVE_API_KEY` add general web search.
+
+**Durable progress:** set `DATABASE_URL` (a free Supabase Postgres works) so practice progress and usage limits survive redeploys. See `SECURITY.md` for the safety measures.
+
 **Choices before generating:** language (English / simplified Arabic MSA / Egyptian + English terms), summary style
 (plain text or diagrams + tables + charts), delivery (on screen, PDF, Word). The summary can be read aloud
 (browser text-to-speech, no server cost). Voice and Arabic need the packages in `packages.txt` (Pango + Noto fonts).
