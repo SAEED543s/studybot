@@ -64,7 +64,7 @@ MAX_AUDIO_MIN = cfg_int("MAX_AUDIO_MIN", 90)             # minutes of audio/vide
 
 _ENV_NAMES = ([v[1] for v in PROVIDERS.values()] + [f"{p.upper()}_{x}" for p in PROVIDERS for x in ("MODELS", "BASE_URL")]
               + ["PROVIDER_ORDER", "ALLOW_PAID_FALLBACK", "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL", "OPENAI_API_KEY",
-                 "OPENAI_MODEL", "OPENAI_BASE_URL"])
+                 "OPENAI_MODEL", "OPENAI_BASE_URL", "CUSTOM_PROVIDERS", "ENABLE_KEYLESS_PROVIDERS"])
 
 
 @st.cache_resource(ttl=6 * 3600)           # re-discover models every 6 h (model lists change)

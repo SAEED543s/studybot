@@ -134,6 +134,19 @@ COMPONENT_CSS = """
 .sb-glyphs i{position:absolute;bottom:-12vh;font:600 clamp(1.4rem,3vw,2.8rem) 'Sora',sans-serif;color:rgba(232,240,255,.11);
   animation:sb-rise linear infinite}
 @keyframes sb-rise{to{transform:translateY(-125vh) rotate(25deg)}}
+.sb-card{position:relative;border-radius:18px;overflow:hidden;background:linear-gradient(160deg,#0a1530,#12307a);
+  box-shadow:0 14px 34px -16px rgba(10,21,48,.7);margin:0 0 .9rem;padding-bottom:.7rem;isolation:isolate}
+.sb-card::before{content:"";position:absolute;inset:0;z-index:-1;background:conic-gradient(from 0deg,transparent,rgba(83,216,236,.5),transparent 30%,rgba(255,179,64,.45),transparent 60%);
+  animation:sb-orbit 9s linear infinite;filter:blur(18px);opacity:.55}
+@keyframes sb-orbit{to{transform:rotate(360deg)}}
+.sb-card .ph{height:150px;background-size:cover;background-position:50% 18%;-webkit-mask-image:linear-gradient(#000 62%,transparent);mask-image:linear-gradient(#000 62%,transparent)}
+.sb-card .pulse{position:absolute;left:0;right:0;top:112px;width:100%;height:34px}
+.sb-card .pulse path{fill:none;stroke:var(--trace);stroke-width:2.2;stroke-linejoin:round;stroke-dasharray:140 400;animation:sb-pulse 2.6s linear infinite;filter:drop-shadow(0 0 4px var(--trace))}
+@keyframes sb-pulse{from{stroke-dashoffset:540}to{stroke-dashoffset:0}}
+.sb-card .cap{padding:0 .9rem;margin-top:-.2rem;display:flex;flex-direction:column}
+.sb-card .cap b{font-size:1.4rem;color:#fff}.sb-card .cap span{font-size:.82rem;color:#b9c9ef}
+.sb-card .facts{display:flex;flex-wrap:wrap;gap:.35rem;padding:.55rem .9rem 0}
+.sb-card .facts i{font-style:normal;font:600 .72rem 'Sora',sans-serif;padding:.18rem .55rem;border-radius:999px;background:rgba(255,255,255,.12);color:#e8f0ff;border:1px solid rgba(83,216,236,.35)}
 .sb-brand{display:flex;align-items:center;gap:.7rem;margin-bottom:.3rem}
 .sb-brand img{width:46px;height:46px;border-radius:50%;object-fit:cover;box-shadow:0 0 0 2px #fff,0 0 0 4px var(--cobalt)}
 .sb-brand b{font:800 1.35rem 'Sora',sans-serif;color:#0a1530}
@@ -192,7 +205,16 @@ def backdrop(stage: str) -> str:
 
 
 def brand() -> str:
-    return f'<div class="sb-brand"><img src="{img("logo.jpg")}" alt=""><b>StudyBot</b></div>'
+    """Sidebar identity card: second portrait, animated pulse line, three quiet facts."""
+    return f"""
+<div class="sb-card">
+  <div class="ph" style="background-image:url('{img("side.jpg")}')"></div>
+  <svg class="pulse" viewBox="0 0 300 40" preserveAspectRatio="none" aria-hidden="true">
+    <path d="M0 20 H60 L72 6 L88 34 L100 20 H150 L162 10 L176 30 L186 20 H300"/>
+  </svg>
+  <div class="cap"><b class="sb-display">StudyBot</b><span>Study smarter. Prove every answer.</span></div>
+  <div class="facts"><i>Free</i><i>Verified</i><i>Voice</i><i>PDF · Word</i></div>
+</div>"""
 
 
 def hero() -> str:

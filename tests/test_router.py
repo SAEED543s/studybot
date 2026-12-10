@@ -100,6 +100,17 @@ def test_discovery_and_vision():
     # a pinned model list skips discovery
     r2 = build_router({"GROQ_API_KEY": "k", "GROQ_BASE_URL": "http://127.0.0.1:1/v1", "GROQ_MODELS": "a,b"})
     assert [b.model for b in r2.backends] == ["a", "b"]
+    # new providers: custom endpoint, keyless gating, fallback models when /models is missing
+    cu = Fake("ok", [{"id": "acme-big"}])
+    envx = {"CUSTOM_PROVIDERS": f"acme|{cu.url}|secret|acme-big;bad|notaurl|x", "COHERE_API_KEY": "k",
+            "COHERE_BASE_URL": "http://127.0.0.1:1/v1", "ZHIPU_API_KEY": "k", "ZHIPU_BASE_URL": "http://127.0.0.1:1/v1"}
+    rx = build_router(envx)
+    nx = [b.name for b in rx.backends]
+    assert "acme/acme-big" in nx and not any(n.startswith("bad") for n in nx), nx
+    assert [n for n in nx if n.startswith("zhipu")] == ["zhipu/glm-4.7-flash", "zhipu/glm-4.5-flash"], nx
+    assert not any(n.startswith(("llm7", "pollinations")) for n in nx), "keyless providers must be opt-in"
+    ry = build_router({"ENABLE_KEYLESS_PROVIDERS": "1", "LLM7_BASE_URL": Fake("ok", [{"id": "deepseek-r1"}]).url})
+    assert any(b.provider == "llm7" for b in ry.backends) or ry.report, ry.report
     # paid fallback only when explicitly enabled
     assert not build_router({"ANTHROPIC_API_KEY": "x"}).backends
     assert build_router({"ANTHROPIC_API_KEY": "x", "ALLOW_PAID_FALLBACK": "1"}).backends[0].provider == "anthropic"

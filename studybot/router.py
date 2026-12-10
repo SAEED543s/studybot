@@ -41,8 +41,20 @@ PROVIDERS = {
     "nvidia": ("https://integrate.api.nvidia.com/v1", "NVIDIA_API_KEY"),
     "huggingface": ("https://router.huggingface.co/v1", "HF_TOKEN"),
     "sambanova": ("https://api.sambanova.ai/v1", "SAMBANOVA_API_KEY"),     # optional; free-tier terms not verified
+    "cohere": ("https://api.cohere.ai/compatibility/v1", "COHERE_API_KEY"),             # trial key (rate-limited)
+    "zhipu": ("https://open.bigmodel.cn/api/paas/v4", "ZHIPU_API_KEY"),                 # free GLM Flash models; phone signup
+    "zai": ("https://api.z.ai/api/paas/v4", "ZAI_API_KEY"),                             # international Z.ai (GLM); terms unverified
+    "siliconflow": ("https://api.siliconflow.com/v1", "SILICONFLOW_API_KEY"),           # free small models; terms unverified
 }
-DEFAULT_ORDER = ["groq", "cerebras", "gemini", "openrouter", "mistral", "nvidia", "sambanova", "huggingface"]
+# Providers that work with no key at all. Anonymous third parties: OFF unless ENABLE_KEYLESS_PROVIDERS=1,
+# because visitors' study files would be sent to them.
+KEYLESS = {"llm7": "https://api.llm7.io/v1", "pollinations": "https://gen.pollinations.ai/v1"}
+# Used when a provider has no /models listing (or it fails) but the key works.
+FALLBACK_MODELS = {"cohere": ["command-a-03-2025", "command-r-plus-08-2024"],
+                   "zhipu": ["glm-4.7-flash", "glm-4.5-flash"], "zai": ["glm-4.7-flash", "glm-4.5-flash"],
+                   "pollinations": ["openai", "mistral"]}
+DEFAULT_ORDER = ["groq", "cerebras", "gemini", "openrouter", "mistral", "nvidia", "sambanova", "huggingface",
+                 "cohere", "zhipu", "zai", "siliconflow", "llm7", "pollinations"]
 ASR_ORDER = ["groq", "gemini", "huggingface"]                              # providers with free speech-to-text
 VISION_PROVIDERS = {"gemini"}
 
@@ -397,6 +409,17 @@ class RouterLLM:
 
 
 # ---------------------------------------------------------------------------------------- construction
+def _custom_providers(env: dict) -> list[tuple[str, str, str, list[str]]]:
+    """CUSTOM_PROVIDERS="name|https://base/v1|API_KEY|model1,model2" (one per line or separated by ';'). Models optional."""
+    out = []
+    for line in re.split(r"[;\n]+", env.get("CUSTOM_PROVIDERS", "")):
+        parts = [x.strip() for x in line.split("|")]
+        if len(parts) >= 3 and re.fullmatch(r"[a-z0-9_-]{2,20}", parts[0].lower()) and parts[1].startswith("http"):
+            models = [m.strip() for m in (parts[3] if len(parts) > 3 else "").split(",") if m.strip()]
+            out.append((parts[0].lower(), parts[1].rstrip("/"), parts[2], models))
+    return out
+
+
 def build_router(env: dict | None = None, per_provider: int = 6) -> RouterLLM:
     """Build the chain from environment variables / secrets.
 
@@ -404,6 +427,8 @@ def build_router(env: dict | None = None, per_provider: int = 6) -> RouterLLM:
     <PROVIDER>_MODELS=a,b,c       pin model IDs instead of auto-discovering
     <PROVIDER>_BASE_URL           override the endpoint
     PROVIDER_ORDER=groq,gemini..  order of providers
+    CUSTOM_PROVIDERS="name|base_url|key|models"   add any other OpenAI-compatible provider (one per line)
+    ENABLE_KEYLESS_PROVIDERS=1    also use anonymous no-key services (LLM7, Pollinations) - privacy trade-off
     ALLOW_PAID_FALLBACK=1         also append Anthropic (ANTHROPIC_API_KEY) / OpenAI (OPENAI_API_KEY + OPENAI_MODEL)
     """
     from concurrent.futures import ThreadPoolExecutor
@@ -412,11 +437,22 @@ def build_router(env: dict | None = None, per_provider: int = 6) -> RouterLLM:
     report: list[str] = []
     keys: dict[str, tuple[str, str]] = {}
     jobs = []
+    custom = _custom_providers(env)                       # CUSTOM_PROVIDERS: any OpenAI-compatible endpoint, no code needed
+    order += [c[0] for c in custom if c[0] not in order]
     for prov in order:
-        if prov not in PROVIDERS:
+        if prov in KEYLESS:
+            if env.get("ENABLE_KEYLESS_PROVIDERS") != "1":
+                continue
+            default_base, key = KEYLESS[prov], "none"
+        elif prov in PROVIDERS:
+            default_base, key_var = PROVIDERS[prov]
+            key = env.get(key_var, "").strip()
+        elif prov in {c[0] for c in custom}:
+            c = next(c for c in custom if c[0] == prov)
+            default_base, key = c[1], c[2]
+            env.setdefault(f"{prov.upper()}_MODELS", ",".join(c[3]))
+        else:
             continue
-        default_base, key_var = PROVIDERS[prov]
-        key = env.get(key_var, "").strip()
         if not key:
             report.append(f"{prov}: no key set")
             continue
@@ -429,7 +465,16 @@ def build_router(env: dict | None = None, per_provider: int = 6) -> RouterLLM:
         prov, base, key, pinned = job
         try:
             with httpx.Client() as client:
-                models = [(m, prov in VISION_PROVIDERS) for m in pinned] or discover_models(prov, base, key, per_provider, client)
+                models = [(m, prov in VISION_PROVIDERS) for m in pinned]
+                if not models:
+                    try:
+                        models = discover_models(prov, base, key, per_provider, client)
+                    except Exception:
+                        if prov not in FALLBACK_MODELS:
+                            raise
+                        models = []
+                    if not models and prov in FALLBACK_MODELS:       # no usable /models listing: well-known free models
+                        models = [(m, False) for m in FALLBACK_MODELS[prov]]
         except Exception as e:                              # provider down at startup: skip it
             log.warning("discovery failed for %s: %s", prov, e)
             code = getattr(getattr(e, "response", None), "status_code", None)
