@@ -61,7 +61,7 @@ Mount a volume on `/data` to keep SRS progress, fair-use counters and the result
 4. Near-duplicates removed; answer positions shuffled in code.
 
 ## Limits you should know
-- The free quota is shared by all visitors: `VISITOR_DAILY_RUNS` / `GLOBAL_DAILY_RUNS` protect it; cached packs are free.
+- The free quota is shared by all visitors. There are no daily caps by default; extra keys add capacity, and the router moves from model to model automatically. Cached packs are free.
 - Free providers may log or train on prompts: the site tells visitors not to upload confidential files.
 - Open models are weaker than top commercial ones: expect more rejected questions. Always read the quote under a question.
 - Arabic output is verified for PDF/Word layout; Arabic *input* documents, handwriting and noisy recordings are less tested. AI-drawn diagrams can contain mistakes (they are labelled). Free-tier limits and model names change over time.
