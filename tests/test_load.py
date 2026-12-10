@@ -23,8 +23,8 @@ def main():
     env = {}
     for k, v in farm.items():
         env[k.upper() + "_API_KEY"] = "k"; env[k.upper() + "_BASE_URL"] = v.url
-    router = build_router(env, per_provider=3)
-    gate = threading.BoundedSemaphore(3)
+    router = build_router(env | {"ROUTER_MAX_INFLIGHT": "64"}, per_provider=3)
+    gate = threading.BoundedSemaphore(int(os.environ.get("GATE", 100000)))
     lat, bad = [], []
 
     def visitor(i):

@@ -126,13 +126,16 @@ class RouterLLM:
     """Same interface as ClaudeLLM (`json(system, user, max_tokens)`), plus `avoid=` for cross-model checking."""
     supports_avoid = True
 
-    def __init__(self, backends: list[Backend], timeout: float = 75, max_wait: float = 30):
+    def __init__(self, backends: list[Backend], timeout: float = 75, max_wait: float = 100, max_inflight: int = 64):
         self.backends = backends
         self.timeout, self.max_wait = timeout, max_wait
         self.lock = threading.RLock()
         self.tl = threading.local()
         self.calls = 0
-        self.client = httpx.Client(timeout=timeout)
+        self.client = httpx.Client(timeout=timeout, limits=httpx.Limits(max_connections=max(100, max_inflight * 2),
+                                                                         max_keepalive_connections=40))
+        self.slots = threading.BoundedSemaphore(max_inflight)   # provider calls in flight at once: thousands of visitors share them fairly
+        self.deadline = 240
         self.report: list[str] = []
         self.keys: dict[str, tuple[str, str]] = {}      # provider -> (base url, key), for speech-to-text
         self.asr_cool: dict[str, float] = {}
@@ -172,13 +175,14 @@ class RouterLLM:
                     x.disabled = why
 
     def _call(self, b: Backend, system: str, user, max_tokens: int, want_json: bool) -> str:
-        with self.lock:
-            b.inflight += 1
-        try:
-            return self._call_inner(b, system, user, max_tokens, want_json)
-        finally:
+        with self.slots:
             with self.lock:
-                b.inflight -= 1
+                b.inflight += 1
+            try:
+                return self._call_inner(b, system, user, max_tokens, want_json)
+            finally:
+                with self.lock:
+                    b.inflight -= 1
 
     def _call_inner(self, b: Backend, system: str, user, max_tokens: int, want_json: bool) -> str:
         for _attempt in range(3):                              # a few in-place fixes (json mode / max_tokens)
@@ -267,7 +271,7 @@ class RouterLLM:
     def complete(self, system: str, user, max_tokens: int = 4000, avoid: str | None = None,
                  want_json: bool = True, vision: bool = False, validate=None):
         """Try models in order until one gives an answer that `validate` accepts. Returns (result, backend_name)."""
-        deadline = time.time() + 120
+        deadline = time.time() + self.deadline
         bad_rounds = 0
         while True:
             cands = self._candidates(avoid, vision)
@@ -495,6 +499,11 @@ def build_router(env: dict | None = None, per_provider: int = 6) -> RouterLLM:
         if env.get("OPENAI_API_KEY") and env.get("OPENAI_MODEL"):
             backends.append(Backend("openai", env["OPENAI_MODEL"], env.get("OPENAI_BASE_URL", "https://api.openai.com/v1"),
                                     env["OPENAI_API_KEY"], vision=True))
-    r = RouterLLM(backends)
+    def num(name, default):
+        try:
+            return float(env.get(name, default))
+        except ValueError:
+            return default
+    r = RouterLLM(backends, max_wait=num("ROUTER_MAX_WAIT", 100), max_inflight=int(num("ROUTER_MAX_INFLIGHT", 64)))
     r.report, r.keys = report, keys
     return r

@@ -59,17 +59,17 @@ DATA = Path(cfg("STUDYBOT_DATA", "."))
 CACHE = DATA / ".cache"
 CACHE.mkdir(parents=True, exist_ok=True)
 APP_PASSWORD = cfg("APP_PASSWORD")                       # optional: leave empty for a fully open site
-VISITOR_RUNS = cfg_int("VISITOR_DAILY_RUNS", 5)          # fresh (non-cached) generations per visitor per day
-GLOBAL_RUNS = cfg_int("GLOBAL_DAILY_RUNS", 300)          # protects the shared free quota
+VISITOR_RUNS = cfg_int("VISITOR_DAILY_RUNS", 0)          # 0 = unlimited (default). Set a number to cap fresh generations per visitor per day
+GLOBAL_RUNS = cfg_int("GLOBAL_DAILY_RUNS", 0)            # 0 = unlimited (default)
 MAX_PAGES = cfg_int("MAX_PAGES", 400)
 MAX_SECTIONS = cfg_int("MAX_SECTIONS", 25)
-ASK_DAILY = cfg_int("ASK_DAILY", 30)                       # research questions per visitor per day
-MAX_CONCURRENT = cfg_int("MAX_CONCURRENT_RUNS", 3)       # generations running at the same time on this server
+ASK_DAILY = cfg_int("ASK_DAILY", 0)                         # 0 = unlimited (default)
+MAX_CONCURRENT = cfg_int("MAX_CONCURRENT_RUNS", 2000)    # generations at the same time (the router shares model calls fairly)
 MAX_AUDIO_MIN = cfg_int("MAX_AUDIO_MIN", 90)             # minutes of audio/video transcribed per generation
 
 _ENV_NAMES = ([v[1] for v in PROVIDERS.values()] + [f"{p.upper()}_{x}" for p in PROVIDERS for x in ("MODELS", "BASE_URL")]
               + ["PROVIDER_ORDER", "ALLOW_PAID_FALLBACK", "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL", "OPENAI_API_KEY",
-                 "OPENAI_MODEL", "OPENAI_BASE_URL", "CUSTOM_PROVIDERS", "ENABLE_KEYLESS_PROVIDERS", "TAVILY_API_KEY", "BRAVE_API_KEY"])
+                 "OPENAI_MODEL", "OPENAI_BASE_URL", "CUSTOM_PROVIDERS", "ENABLE_KEYLESS_PROVIDERS", "TAVILY_API_KEY", "BRAVE_API_KEY", "ROUTER_MAX_WAIT", "ROUTER_MAX_INFLIGHT"])
 
 
 @st.cache_resource(ttl=6 * 3600)           # re-discover models every 6 h (model lists change)
@@ -80,6 +80,16 @@ def get_router():
 @st.cache_resource
 def gate() -> threading.BoundedSemaphore:
     return threading.BoundedSemaphore(MAX_CONCURRENT)
+
+
+@st.cache_resource
+def active() -> dict:
+    return {"n": 0, "who": set(), "lock": threading.Lock()}
+
+
+def workers_for(n_active: int) -> int:
+    """Fewer parallel calls per generation as more people generate at once, so everyone keeps moving."""
+    return 8 if n_active <= 20 else 4 if n_active <= 100 else 2
 
 
 _SECRET_LIKE = re.compile(r"(sk-[A-Za-z0-9_-]{6,}|nvapi-[A-Za-z0-9_-]{6,}|hf_[A-Za-z0-9]{6,}|gsk_[A-Za-z0-9]{6,}|AIza[A-Za-z0-9_-]{10,}|"
@@ -324,20 +334,30 @@ def build() -> dict:
         except (OSError, ValueError):
             pass                                   # corrupt cache file: just regenerate
     who, T = visitor_id(), tracker()
-    if T.runs_today(who) >= VISITOR_RUNS:
+    if VISITOR_RUNS and T.runs_today(who) >= VISITOR_RUNS:
         raise BusyError(f"You've used your {VISITOR_RUNS} free generations for today. Come back tomorrow "
                         f"(previously generated packs still load instantly).")
-    if T.runs_today() >= GLOBAL_RUNS:
+    if GLOBAL_RUNS and T.runs_today() >= GLOBAL_RUNS:
         raise BusyError("The site reached today's free capacity. Please come back tomorrow.")
     bar = st.progress(0.0, text="Starting…")
+    act = active()
+    with act["lock"]:
+        if uid in act["who"]:                             # one generation at a time per browser session (not per IP: campuses share IPs)
+            bar.empty()
+            raise BusyError("You already have a study pack being generated. Wait for it to finish.")
+        act["who"].add(uid)
+        act["n"] += 1
+        n_active = act["n"]
     g, waited = gate(), 0
-    while not g.acquire(timeout=2):                       # at most MAX_CONCURRENT generations at once; others queue briefly
+    while not g.acquire(timeout=2):                       # only reached if MAX_CONCURRENT is set low
         waited += 2
         bar.progress(0.01, text=f"Busy right now – you're in the queue ({waited}s)…")
-        if waited >= 150:
+        if waited >= 600:
+            with act["lock"]:
+                act["who"].discard(uid); act["n"] -= 1
             bar.empty()
             raise BusyError("Many people are generating packs right now. Please try again in a couple of minutes.")
-    T.add_run(who)                                        # reserve the slot first so parallel tabs can't exceed the limit
+    T.add_run(who)
     ok = False
     try:
         todo = sections[:n_sec]
@@ -347,11 +367,13 @@ def build() -> dict:
                 s.index = i
         if not todo:
             raise ValueError("No readable text was found in your files or recordings.")
-        res = P.run(router, todo, lang=lang, n_mcq=n_mcq, n_open=n_open, n_tf=n_tf, exam_text=exam_text, workers=8,
+        res = P.run(router, todo, lang=lang, n_mcq=n_mcq, n_open=n_open, n_tf=n_tf, exam_text=exam_text, workers=workers_for(n_active),
                     visual=visual, progress=lambda p, m: bar.progress(min(max(p, 0.1), 1.0), text=m))
         ok = True
     finally:
         g.release()
+        with act["lock"]:
+            act["who"].discard(uid); act["n"] -= 1
         bar.empty()
         if not ok:
             T.refund(who)                                 # a failed run must not cost the visitor a generation
@@ -377,7 +399,7 @@ def ask_panel(kp: str, lang: str | None = None) -> None:
         st.warning("No AI models are available right now. Please try again later.")
     elif sent:
         who, T = "ask:" + visitor_id(), tracker()
-        if T.runs_today(who) >= ASK_DAILY:
+        if ASK_DAILY and T.runs_today(who) >= ASK_DAILY:
             st.warning(f"You've used today's {ASK_DAILY} questions. Come back tomorrow.")
         else:
             T.add_run(who)
