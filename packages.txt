@@ -1,3 +1,7 @@
 tesseract-ocr
 tesseract-ocr-ara
 graphviz
+libpango-1.0-0
+libpangoft2-1.0-0
+fonts-noto-core
+fonts-dejavu-core

@@ -12,7 +12,7 @@ from __future__ import annotations
 import hashlib
 import random
 import re
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Callable
 
 from .llm import LLM, FatalLLMError
@@ -23,7 +23,17 @@ Progress = Callable[[float, str], None]
 # splits past-exam text into one chunk per question: blank lines, or lines starting "Q1." / "2)" / "Question 3:"
 EXAM_SPLIT = r"\n\s*\n|\n(?=\s*(?:q(?:uestion)?\s*\d+|\d+)\s*[.):\-])"
 
-LANGS = {"en": "Write in clear, simple English."}
+_KEEP = ("Keep every technical term, symbol, formula, unit and acronym exactly in English (you may add a short "
+         "explanation after it). Any quotation copied from the source text ('evidence') MUST stay verbatim in the "
+         "source's own language - never translate it. JSON keys stay in English.")
+LANGS = {
+    "en": "Write in clear, simple English.",
+    "ar": "Write all explanations, summaries, questions and answer options in Modern Standard Arabic (simple, clear "
+          "Fusha, suitable for university students). " + _KEEP,
+    "ar_eg": "Write all explanations, summaries, questions and answer options in simple, friendly Egyptian Arabic "
+             "(Egyptian colloquial, the way a friendly tutor explains to a student in Cairo). " + _KEEP,
+}
+LANG_NAMES = {"en": "English", "ar": "Arabic (MSA)", "ar_eg": "Arabic (Egyptian)"}
 BLOOM = ["remember", "understand", "apply", "analyze"]
 
 
@@ -90,14 +100,70 @@ Return JSON:
      "formula": "formula or empty string", "importance": 1-5,
      "related": ["names of other concepts in this text it depends on / contrasts with"]}}
  ],
- "common_mistakes": ["typical student misunderstandings about this material"]
+ "common_mistakes": ["typical student misunderstandings about this material"]{visual_fields}
 }}
 Importance 5 = definitely examinable (definitions, laws, formulas, procedures, comparisons)."""
 
 
-def analyze_section(llm: LLM, sec: Section, lang: str) -> dict:
+VISUAL_FIELDS = """,
+ "diagram": {{"title": "what the diagram shows", "nodes": ["3-10 short labels, each a thing named in the text"],
+   "edges": [["from label", "to label", "short relation, e.g. causes / is part of / leads to"]]}} or null if the text has no process/structure worth drawing,
+ "table": {{"title": "what is compared", "columns": ["first column header", "..."], "rows": [["cell", "..."]]}} or null if the text compares nothing"""
+
+
+def _txt(x, n=60) -> str:
+    return re.sub(r"\s+", " ", str(x)).strip()[:n]
+
+
+def clean_diagram(d) -> dict | None:
+    """Model output is untrusted: keep only well-formed, bounded nodes/edges whose endpoints exist."""
+    if not isinstance(d, dict):
+        return None
+    nodes = []
+    for n in _as_list(d.get("nodes"))[:12]:
+        t = _txt(n if not isinstance(n, dict) else n.get("label", ""), 40)
+        if t and t not in nodes:
+            nodes.append(t)
+    edges = []
+    for e in _as_list(d.get("edges"))[:20]:
+        if isinstance(e, (list, tuple)) and len(e) >= 2:
+            a, b = _txt(e[0], 40), _txt(e[1], 40)
+            if a in nodes and b in nodes and a != b:
+                edges.append([a, b, _txt(e[2], 30) if len(e) > 2 else ""])
+    if len(nodes) < 3 or not edges:
+        return None
+    return {"title": _txt(d.get("title", ""), 80), "nodes": nodes, "edges": edges}
+
+
+def clean_table(t) -> dict | None:
+    if not isinstance(t, dict):
+        return None
+    cols = [_txt(c, 40) for c in _as_list(t.get("columns"))[:6]]
+    if len(cols) < 2 or not all(cols):
+        return None
+    rows = []
+    for r in _as_list(t.get("rows"))[:12]:
+        if isinstance(r, (list, tuple)):
+            cells = [_txt(c, 120) for c in r[:len(cols)]]
+            if len(cells) == len(cols) and any(cells):
+                rows.append(cells)
+    return {"title": _txt(t.get("title", ""), 80), "columns": cols, "rows": rows} if rows else None
+
+
+def diagram_dot(d: dict) -> str:
+    lines = ["digraph G {", 'rankdir=LR; bgcolor="transparent"; node [shape=box, style="rounded,filled", fillcolor="#e8f0fe", '
+             'color="#4a6fa5", fontname="DejaVu Sans"]; edge [color="#555555", fontname="DejaVu Sans", fontsize=10];']
+    for n in d["nodes"]:
+        lines.append(f"{_dq(n)};")
+    for a, b, r in d["edges"]:
+        lines.append(f'{_dq(a)} -> {_dq(b)}' + (f' [label={_dq(r)}]' if r else "") + ";")
+    return "\n".join(lines + ["}"])
+
+
+def analyze_section(llm: LLM, sec: Section, lang: str, visual: bool = False) -> dict:
     d = ask(llm, ANALYZE_SYS.format(lang=LANGS[lang]),
-            ANALYZE_USER.format(title=sec.title, text=sec.text), 3500, ("summary_short", "concepts"))
+            ANALYZE_USER.format(title=sec.title, text=sec.text, visual_fields=VISUAL_FIELDS if visual else ""),
+            4500 if visual else 3500, ("summary_short", "concepts"))
     concepts = []
     for c in _as_list(d.get("concepts")):
         if isinstance(c, dict) and c.get("name"):
@@ -111,7 +177,9 @@ def analyze_section(llm: LLM, sec: Section, lang: str) -> dict:
             "summary_short": str(d.get("summary_short", "")),
             "summary_points": [str(p) for p in _as_list(d.get("summary_points"))],
             "common_mistakes": [str(p) for p in _as_list(d.get("common_mistakes"))],
-            "concepts": concepts}
+            "concepts": concepts,
+            "diagram": clean_diagram(d.get("diagram")) if visual else None,
+            "table": clean_table(d.get("table")) if visual else None}
 
 
 def merge_concepts(per_section: list[dict]) -> list[dict]:
@@ -396,8 +464,8 @@ def dedupe(questions: list[dict], thr: float = 0.7) -> list[dict]:
 
 # ----------------------------------------------------------------------------- 5. orchestration
 def run(llm: LLM, sections: list[Section], *, lang: str = "en", n_mcq: int = 6, n_open: int = 2,
-        n_tf: int = 2, exam_text: str = "", progress: Progress | None = None, workers: int = 4,
-        seed: int = 7) -> dict:
+        n_tf: int = 2, exam_text: str = "", progress: Progress | None = None, workers: int = 8,
+        seed: int = 7, visual: bool = False) -> dict:
     prog = progress or (lambda p, m: None)
     rng = random.Random(seed)
     total = len(sections)
@@ -423,32 +491,34 @@ def run(llm: LLM, sections: list[Section], *, lang: str = "en", n_mcq: int = 6, 
         prog(0.02, "Learning the instructor's exam style…")
         exam_profile = safe("exam style analysis", lambda: analyze_exams(llm, exam_text, lang), None)
 
-    prog(0.05, "Reading sections & extracting concepts…")
-    with ThreadPoolExecutor(workers) as ex:
-        analyses = list(ex.map(
-            lambda s: safe(f"analysis of '{s.title}'", lambda: analyze_section(llm, s, lang), empty_analysis(s)),
-            sections))
-    concepts = merge_concepts(analyses)
-    prog(0.35, "Building concept map & summaries…")
-    overall = safe("overall summary", lambda: overall_summary(llm, analyses, lang),
-                   {"overview": "", "key_takeaways": [], "revision_order": []})
+    prog(0.05, "Analysing sections and generating verified questions…")
 
-    def gen_and_verify(i: int) -> tuple[list[dict], int]:
+    def job(i: int) -> tuple[dict, list[dict]]:
+        """One section end to end (analyse -> generate -> verify), so a fast model never waits for a slow section."""
         sec = sections[i]
+        an = safe(f"analysis of '{sec.title}'", lambda: analyze_section(llm, sec, lang, visual), empty_analysis(sec))
 
         def work() -> list[dict]:
-            qs = generate_for_section(llm, sec, analyses[i], lang, n_mcq, n_open, n_tf, exam_profile,
-                                      random.Random(seed + i))
+            qs = generate_for_section(llm, sec, an, lang, n_mcq, n_open, n_tf, exam_profile, random.Random(seed + i))
             return verify_section(llm, sec, qs)       # if verification fails nothing is shown (fail closed)
-        qs = safe(f"questions for '{sec.title}'", work, [])
-        return qs, len(qs)
+        return an, safe(f"questions for '{sec.title}'", work, [])
 
-    prog(0.45, "Generating & verifying questions…")
-    all_q: list[dict] = []
-    with ThreadPoolExecutor(workers) as ex:
-        for k, (qs, _) in enumerate(ex.map(gen_and_verify, range(total))):
-            all_q += qs
-            prog(0.45 + 0.45 * (k + 1) / total, f"Verified section {k + 1}/{total}")
+    analyses: list[dict] = [empty_analysis(s) for s in sections]
+    per_q: list[list[dict]] = [[] for _ in sections]
+    ex = ThreadPoolExecutor(max(1, min(workers, total or 1)))
+    try:
+        futs = {ex.submit(job, i): i for i in range(total)}
+        for k, f in enumerate(as_completed(futs)):
+            i = futs[f]
+            analyses[i], per_q[i] = f.result()          # FatalLLMError propagates and aborts the run
+            prog(0.05 + 0.85 * (k + 1) / total, f"Finished section {k + 1}/{total}")
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
+    all_q: list[dict] = [q for qs in per_q for q in qs]
+    concepts = merge_concepts(analyses)
+    prog(0.92, "Writing the overall summary…")
+    overall = safe("overall summary", lambda: overall_summary(llm, analyses, lang),
+                   {"overview": "", "key_takeaways": [], "revision_order": []})
 
     topics = score_topics(concepts, exam_text, exam_profile)
     tscore = {t["concept"].lower(): t["score"] for t in topics}
@@ -464,7 +534,7 @@ def run(llm: LLM, sections: list[Section], *, lang: str = "en", n_mcq: int = 6, 
     return {
         "meta": {"sections": total, "lang": lang, "llm_calls": getattr(llm, "calls", None),
                  "generated": len(all_q), "accepted": len(accepted), "rejected": len(rejected),
-                 "had_exam_style": bool(exam_profile), "errors": errors},
+                 "had_exam_style": bool(exam_profile), "visual": visual, "errors": errors},
         "overall": overall, "sections": analyses, "concepts": concepts, "graph_dot": graph_dot(concepts),
         "cheat_sheet": cheat_sheet(concepts), "topics": topics, "exam_profile": exam_profile,
         "questions": accepted, "rejected": rejected,

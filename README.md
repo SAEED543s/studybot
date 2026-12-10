@@ -4,8 +4,13 @@ Free for everyone: no sign-up, no API key. The server chains many free open-mode
 automatically, so the site keeps working when one hits its limit.
 
 **Files:** PDF · Word (.docx) · PowerPoint (.pptx) · Excel/CSV · text/Markdown/HTML/JSON · images (OCR; plus
-diagram understanding when a Gemini key is set) · ZIP of these. Not supported: old .doc/.ppt/.xls (re-save as the new
-format), audio/video.
+diagram understanding when a Gemini key is set) · ZIP of these · **audio/video lectures and mic recordings**
+(free speech-to-text: Groq Whisper → Gemini → Hugging Face Whisper). Not supported: old .doc/.ppt/.xls (re-save as the
+new format).
+
+**Choices before generating:** language (English / simplified Arabic MSA / Egyptian + English terms), summary style
+(plain text or diagrams + tables + charts), delivery (on screen, PDF, Word). The summary can be read aloud
+(browser text-to-speech, no server cost). Voice and Arabic need the packages in `packages.txt` (Pango + Noto fonts).
 
 ## Run locally
 ```bash
@@ -51,4 +56,4 @@ Mount a volume on `/data` to keep SRS progress, fair-use counters and the result
 - The free quota is shared by all visitors: `VISITOR_DAILY_RUNS` / `GLOBAL_DAILY_RUNS` protect it; cached packs are free.
 - Free providers may log or train on prompts: the site tells visitors not to upload confidential files.
 - Open models are weaker than top commercial ones: expect more rejected questions. Always read the quote under a question.
-- Right-to-left (Arabic) documents and handwriting are not tested. Free-tier limits and model names change over time.
+- Arabic output is verified for PDF/Word layout; Arabic *input* documents, handwriting and noisy recordings are less tested. AI-drawn diagrams can contain mistakes (they are labelled). Free-tier limits and model names change over time.

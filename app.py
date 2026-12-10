@@ -12,16 +12,19 @@ import uuid
 from pathlib import Path
 
 import streamlit as st
+import streamlit.components.v1 as components
 
 from studybot import pipeline as P
+from studybot import report as RP
+from studybot.audio import is_media, transcribe_media
 from studybot.exporter import to_anki_csv, to_json, to_markdown
 from studybot.llm import FatalLLMError
 from studybot.pdf_reader import Section
-from studybot.readers import SUPPORTED_EXT, read_any
+from studybot.readers import DOC_EXT, SUPPORTED_EXT, read_any
 from studybot.router import PROVIDERS, BusyError, build_router
 from studybot.srs import Tracker
 
-PIPE_VERSION = "3"            # bump when the pipeline changes so old cached packs are not reused
+PIPE_VERSION = "4"            # bump when the pipeline changes so old cached packs are not reused
 LETTERS = "ABCD"
 
 st.set_page_config(page_title="StudyBot", page_icon="📚", layout="wide")
@@ -54,6 +57,7 @@ VISITOR_RUNS = cfg_int("VISITOR_DAILY_RUNS", 5)          # fresh (non-cached) ge
 GLOBAL_RUNS = cfg_int("GLOBAL_DAILY_RUNS", 300)          # protects the shared free quota
 MAX_PAGES = cfg_int("MAX_PAGES", 400)
 MAX_SECTIONS = cfg_int("MAX_SECTIONS", 25)
+MAX_AUDIO_MIN = cfg_int("MAX_AUDIO_MIN", 90)             # minutes of audio/video transcribed per generation
 
 _ENV_NAMES = ([v[1] for v in PROVIDERS.values()] + [f"{p.upper()}_{x}" for p in PROVIDERS for x in ("MODELS", "BASE_URL")]
               + ["PROVIDER_ORDER", "ALLOW_PAID_FALLBACK", "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL", "OPENAI_API_KEY",
@@ -62,7 +66,7 @@ _ENV_NAMES = ([v[1] for v in PROVIDERS.values()] + [f"{p.upper()}_{x}" for p in 
 
 @st.cache_resource(ttl=6 * 3600)           # re-discover models every 6 h (model lists change)
 def get_router():
-    return build_router({n: cfg(n) for n in _ENV_NAMES if cfg(n)}, per_provider=cfg_int("MODELS_PER_PROVIDER", 4))
+    return build_router({n: cfg(n) for n in _ENV_NAMES if cfg(n)}, per_provider=cfg_int("MODELS_PER_PROVIDER", 6))
 
 
 @st.cache_resource
@@ -87,6 +91,46 @@ def _cleanup_cache(days: int = 30) -> bool:
 def read_cached(name: str, raw: bytes, max_pages: int, use_vision: bool):
     vision = get_router().describe_image if use_vision else None
     return read_any(name, raw, max_pages, vision)
+
+
+LANG_CHOICES = {"en": "English", "ar": "العربية الفصحى المبسطة (Arabic, simplified)",
+                "ar_eg": "مصري مبسط + مصطلحات إنجليزي (Egyptian + English terms)"}
+STYLE_CHOICES = {"text": "Plain text summary (simple, fast)",
+                 "visual": "Structured: diagrams, tables and charts (AI-drawn from your file)"}
+SPEECH_LANG = {"en": "en-US", "ar": "ar-SA", "ar_eg": "ar-EG"}
+
+
+def rtl_css(lang: str) -> None:
+    if lang in ("ar", "ar_eg"):
+        st.markdown("<style>.stMarkdown, .stCaption, [data-testid='stExpander'] p, [data-testid='stAlert'] p, "
+                    "[data-testid='stExpander'] li {unicode-bidi: plaintext; text-align: start;}</style>",
+                    unsafe_allow_html=True)
+
+
+def read_aloud(text: str, lang: str) -> None:
+    """Free text-to-speech in the visitor's own browser (Web Speech API) - no server quota used."""
+    payload = json.dumps(text[:6000]).replace("</", "<\\/")
+    html_doc = (f"""
+<div style="font-family:sans-serif">
+<button id=p style="padding:6px 14px;border-radius:6px;border:1px solid #4a6fa5;background:#4a6fa5;color:#fff;cursor:pointer">🔊 Read aloud</button>
+<button id=s style="padding:6px 14px;border-radius:6px;border:1px solid #999;background:#fff;cursor:pointer">⏹ Stop</button>
+<span id=m style="font-size:12px;color:#777;margin-inline-start:8px"></span></div>
+<script>
+const T={payload}, L={json.dumps(SPEECH_LANG.get(lang, "en-US"))}, m=document.getElementById('m');
+const ss=window.speechSynthesis;
+if(!ss){{m.textContent='Your browser has no speech support.';}}
+document.getElementById('p').onclick=()=>{{
+  if(!ss)return; ss.cancel();
+  const u=new SpeechSynthesisUtterance(T); u.lang=L; u.rate=0.95;
+  const v=ss.getVoices().find(v=>v.lang&&v.lang.toLowerCase().startsWith(L.slice(0,2)));
+  if(v)u.voice=v; else if(L.startsWith('ar'))m.textContent='No Arabic voice installed on this device - it may read poorly.';
+  ss.speak(u);}};
+document.getElementById('s').onclick=()=>ss&&ss.cancel();
+</script>""")
+    if hasattr(st, "iframe"):                       # components.v1.html is being removed from Streamlit
+        st.iframe(html_doc, height=60)
+    else:
+        components.html(html_doc, height=50)
 
 
 def visitor_id() -> str:
@@ -135,11 +179,21 @@ with st.sidebar:
     profile = st.text_input("Your name (optional)", help="Type the same name next time to keep your practice "
                             "progress. Empty = progress lasts only for this browser tab.").strip().lower()
     files = st.file_uploader("📄 Study files (any type)", type=SUPPORTED_EXT, accept_multiple_files=True,
-                             help="PDF, Word, PowerPoint, Excel/CSV, text/Markdown/HTML, images (OCR), or a ZIP of these.")
+                             help="PDF, Word, PowerPoint, Excel/CSV, text/Markdown/HTML, images (OCR), a ZIP of these, "
+                                  "or an audio/video lecture recording (it is transcribed when you press Generate).")
+    mic = st.audio_input("🎤 Or record your voice / the lecture") if router.has_asr() else None
     exams = st.file_uploader("📝 Past exams (optional – teaches the doctor's style)",
                              type=["pdf", "txt", "md", "docx"], accept_multiple_files=True)
 
+    media: list[tuple[str, bytes]] = []
     for f in files or []:
+        if is_media(f.name):
+            if not router.has_asr():
+                st.error(f"{f.name}: audio/video needs a speech-to-text key (Groq, Gemini or Hugging Face) on this server.")
+            else:
+                media.append((f.name, f.getvalue()))
+                st.caption(f"🎙️ {f.name} – will be transcribed when you press Generate")
+            continue
         try:
             secs, info = read_cached(f.name, f.getvalue(), MAX_PAGES, router.has_vision())
         except ValueError as e:
@@ -159,6 +213,8 @@ with st.sidebar:
             st.warning(f"{f.name}: only the first {MAX_PAGES} of {info['pages']} pages were read.")
         if not secs and info.get("kind") != "image":
             st.warning(f"{f.name}: nothing readable was found.")
+    if mic is not None:
+        media.append(("recording.wav", mic.getvalue()))
     n_sec = min(len(sections), MAX_SECTIONS)
     for i, s in enumerate(sections):
         s.index = i
@@ -169,7 +225,7 @@ with st.sidebar:
         st.caption(f"{n_sec} section(s) → about {3 * n_sec + 2} free model calls. Large files can take a few minutes.")
     ready = router.ready_count()
     go = st.button("🚀 Generate study pack", type="primary", width="stretch",
-                   disabled=not (sections and router.backends))
+                   disabled=not ((sections or media) and router.backends))
     with st.expander("🤖 AI models status"):
         if not router.backends:
             st.error("No AI provider is available on this server.")
@@ -195,14 +251,47 @@ def exam_text_from(uploads) -> str:
     return "\n\n".join(out)
 
 
+@st.dialog("How do you want your study pack?")
+def options_dialog():
+    lang = st.radio("🌍 Language", list(LANG_CHOICES), format_func=LANG_CHOICES.get, index=0)
+    style = st.radio("🧩 Summary style", list(STYLE_CHOICES), format_func=STYLE_CHOICES.get, index=0)
+    out = st.multiselect("📦 Deliver as", ["On screen", "PDF", "Word"], default=["On screen"],
+                         help="On-screen always works; PDF and Word are made after generation in the Export tab.")
+    st.caption("Technical terms stay in English in the Arabic options. Quotes from your file are never translated.")
+    if st.button("Start", type="primary", width="stretch"):
+        st.session_state["opts"] = {"lang": lang, "style": style, "out": out or ["On screen"]}
+        st.session_state["run"] = True
+        st.rerun()
+
+
+def transcribe_all(bar) -> list[Section]:
+    out: list[Section] = []
+    budget = MAX_AUDIO_MIN
+    for name, raw in media:
+        if budget <= 0:
+            st.warning(f"{name}: skipped - the {MAX_AUDIO_MIN}-minute audio limit per generation was reached.")
+            continue
+        bar.progress(0.02, text=f"Transcribing {name}…")
+        secs, info = transcribe_media(lambda b: router.transcribe(b, "audio/mpeg", "chunk.mp3"), name, raw, budget,
+                                      progress=lambda d, n, name=name: bar.progress(0.02 + 0.06 * d / n, text=f"Transcribing {name}: {d}/{n}"))
+        budget -= info["pages"] * 10
+        for n_ in info["notes"]:
+            st.warning(n_)
+        out += secs
+    return out
+
+
 def build() -> dict:
-    todo = sections[:n_sec]
+    opts = st.session_state.get("opts") or {"lang": "en", "style": "text", "out": ["On screen"]}
+    lang, visual = opts["lang"], opts["style"] == "visual"
     exam_text = exam_text_from(exams)
     h = hashlib.sha256()
     for f in files:
         h.update(f.getvalue())
+    for _, raw in media:
+        h.update(raw)
     h.update(exam_text.encode())
-    h.update(f"{PIPE_VERSION}|{n_mcq}|{n_open}|{n_tf}|{n_sec}".encode())
+    h.update(f"{PIPE_VERSION}|{n_mcq}|{n_open}|{n_tf}|{n_sec}|{lang}|{visual}|{len(media)}".encode())
     key = h.hexdigest()[:16]
     cached = CACHE / f"{key}.json"
     if cached.exists():
@@ -220,8 +309,15 @@ def build() -> dict:
         raise BusyError("The site reached today's free capacity. Please come back tomorrow.")
     bar = st.progress(0.0, text="Starting…")
     try:
-        res = P.run(router, todo, lang="en", n_mcq=n_mcq, n_open=n_open, n_tf=n_tf, exam_text=exam_text, workers=3,
-                    progress=lambda p, m: bar.progress(min(p, 1.0), text=m))
+        todo = sections[:n_sec]
+        if media:
+            todo = (todo + transcribe_all(bar))[:MAX_SECTIONS]
+            for i, s in enumerate(todo):
+                s.index = i
+        if not todo:
+            raise ValueError("No readable text was found in your files or recordings.")
+        res = P.run(router, todo, lang=lang, n_mcq=n_mcq, n_open=n_open, n_tf=n_tf, exam_text=exam_text, workers=8,
+                    visual=visual, progress=lambda p, m: bar.progress(min(max(p, 0.1), 1.0), text=m))
     finally:
         bar.empty()
     T.add_run(who)
@@ -231,6 +327,9 @@ def build() -> dict:
 
 
 if go:
+    options_dialog()
+
+if st.session_state.pop("run", False):
     try:
         with st.spinner("Working… (free models can be slow; you can leave this tab open)"):
             res_new = build()
@@ -244,7 +343,7 @@ if go:
     except FatalLLMError as e:
         st.error(f"Could not reach the AI models: {e}")
     except Exception as e:
-        st.error(f"Failed: {e}")
+        st.error(f"Failed: {type(e).__name__}: {e}")
 
 res = st.session_state.get("res")
 if not res:
@@ -257,13 +356,18 @@ if not res:
   blind by a *different* AI model and rejected if it disagrees
 - Upload past exams → the app imitates the doctor's style and ranks topics by likelihood
 - Practice mode with spaced repetition that targets your weak concepts
+- Choose the language (English, simplified Arabic, or Egyptian + English terms), plain or diagram-rich summaries,
+  and PDF / Word / on-screen delivery
+- Upload a lecture **recording** or speak into the mic – it is transcribed, then summarised; the summary can be read aloud
 
-**Works with:** PDF · Word · PowerPoint · Excel/CSV · text/Markdown/HTML · images (OCR) · ZIP of these
+**Works with:** PDF · Word · PowerPoint · Excel/CSV · text/Markdown/HTML · images (OCR) · audio/video · ZIP of these
 
 ⚠️ AI can still make mistakes – use the quote shown under each question to double-check before relying on it.""")
     st.stop()
 
 m = res["meta"]
+rlang = m.get("lang", "en")
+rtl_css(rlang)
 k1, k2, k3, k4 = st.columns(4)
 k1.metric("Sections", m["sections"]); k2.metric("Verified questions", m["accepted"])
 k3.metric("Rejected by verifier", m["rejected"], help="Hallucinated, ambiguous or wrongly-keyed questions removed")
@@ -281,6 +385,9 @@ tabs = st.tabs(["📝 Summary", "🗺️ Concept map", "🎯 Likely topics", "�
 
 with tabs[0]:
     st.subheader("Overview"); st.write(res["overall"]["overview"])
+    spoken = " ".join([res["overall"]["overview"]] + res["overall"]["key_takeaways"])
+    if spoken.strip():
+        read_aloud(spoken, rlang)
     st.subheader("Must-remember")
     for t in res["overall"]["key_takeaways"]:
         st.markdown(f"- {t}")
@@ -290,6 +397,13 @@ with tabs[0]:
         with st.expander(f"{s['title']}  ({loc(s)})"):
             st.markdown(f"**{s['summary_short']}**")
             for p in s["summary_points"]: st.markdown(f"- {p}")
+            if s.get("diagram"):
+                st.graphviz_chart(P.diagram_dot(s["diagram"]), width="stretch")
+                st.caption(f"{s['diagram']['title']} – drawn by AI from your file, check it against the source.")
+            if s.get("table"):
+                tb = s["table"]
+                st.markdown(f"**{tb['title']}**")
+                st.table([dict(zip(tb["columns"], row)) for row in tb["rows"]])
             if s["common_mistakes"]:
                 st.warning("Common mistakes:\n" + "\n".join(f"- {x}" for x in s["common_mistakes"]))
     st.subheader("Cheat sheet")
@@ -307,6 +421,8 @@ with tabs[1]:
 
 with tabs[2]:
     st.caption("Score = 45% importance + 25% coverage across the file + 30% frequency in past exams (if provided).")
+    if m.get("visual") and res["topics"]:
+        st.bar_chart({t["concept"]: t["score"] for t in res["topics"][:12]}, horizontal=True)
     for t in res["topics"][:25]:
         st.progress(min(1.0, t["score"]), text=f"{t['concept']} — {t['score']:.2f}"
                     + (f"  (exam signal {t['exam_signal']:.2f})" if res["meta"]["had_exam_style"] else ""))
@@ -371,7 +487,33 @@ with tabs[5]:
     with st.expander(f"🚫 Rejected by verifier ({len(res['rejected'])})"):
         for q in res["rejected"]: st.markdown(f"- {q['question']} — `{', '.join(q['flags'])}`")
 
+@st.cache_data(show_spinner="Building your PDF…", max_entries=4)
+def make_pdf(key: str, lang: str, _res: dict) -> bytes:
+    return RP.to_pdf(_res, lang)
+
+
+@st.cache_data(show_spinner="Building your Word file…", max_entries=4)
+def make_docx(key: str, lang: str, _res: dict) -> bytes:
+    return RP.to_docx(_res, lang)
+
+
 with tabs[6]:
+    want = (st.session_state.get("opts") or {}).get("out", ["On screen"])
+    c1_, c2_ = st.columns(2)
+    for col, label, ext, mk, mime in ((c1_, "PDF", "pdf", make_pdf, "application/pdf"),
+                                      (c2_, "Word", "docx", make_docx,
+                                       "application/vnd.openxmlformats-officedocument.wordprocessingml.document")):
+        with col:
+            if label in want or st.session_state.get(f"want_{ext}"):
+                try:
+                    st.download_button(f"⬇️ {label} study pack", mk(res["_key"], rlang, res), f"study_pack.{ext}", mime=mime,
+                                       type="primary")
+                except Exception as e:
+                    st.error(f"{label} export failed: {e}")
+            elif st.button(f"Make {label} version"):
+                st.session_state[f"want_{ext}"] = True
+                st.rerun()
+    st.download_button("Printable web page (HTML)", RP.to_html(res, rlang), "study_pack.html", mime="text/html")
     st.download_button("Markdown revision pack", to_markdown(res), "study_pack.md", mime="text/markdown")
     st.download_button("Anki CSV (import into Anki)", to_anki_csv(res), "anki_cards.csv", mime="text/csv")
     st.download_button("Raw JSON", to_json(res), "study_pack.json", mime="application/json")

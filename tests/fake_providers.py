@@ -46,8 +46,22 @@ class _H(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         s = self.server
         s.hits += 1
-        body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+        raw = self.rfile.read(int(self.headers["content-length"]))
         m = s.mode
+        if self.path.endswith("/audio/transcriptions") or ":generateContent" in self.path or "/hf-inference/" in self.path:
+            s.asr_hits = getattr(s, "asr_hits", 0) + 1
+            if m == "limit":
+                return self._send(429, {"error": {"message": "rate limit"}})
+            if m == "auth":
+                return self._send(401, {"error": {"message": "invalid api key"}})
+            text = (f"Part {s.asr_hits}. The fuzzy set maps every element to a membership degree between zero and one. "
+                    "The centroid method computes the centre of gravity of the aggregated output shape. "
+                    "A rule base combines several antecedents with the minimum operator in a Mamdani controller. "
+                    "Defuzzification converts the aggregated fuzzy output back into one crisp control value.")
+            if ":generateContent" in self.path:
+                return self._send(200, {"candidates": [{"content": {"parts": [{"text": text}]}}]})
+            return self._send(200, {"text": text})
+        body = json.loads(raw)
         if m == "limit":
             return self._send(429, {"error": {"message": "rate limit"}}, {"retry-after": "2"})
         if m == "daily":

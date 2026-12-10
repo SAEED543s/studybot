@@ -3,7 +3,7 @@
 PDF, Word (.docx), PowerPoint (.pptx), Excel (.xlsx) / CSV, text / Markdown / HTML / JSON, images (OCR, plus an
 optional vision model for diagrams), and ZIP archives of those. Everything ends up as the same `Section` objects, so
 the rest of the pipeline (verification, questions, SRS...) is format-agnostic.
-Not supported (the user gets a clear message): legacy .doc/.ppt/.xls, audio/video, encrypted files.
+Audio/video are handled by audio.py (speech-to-text). Not supported (clear message): legacy .doc/.ppt/.xls, encrypted files.
 """
 from __future__ import annotations
 
@@ -16,12 +16,14 @@ from html.parser import HTMLParser
 from pathlib import PurePosixPath
 from typing import Callable
 
+from .audio import MEDIA_EXT
 from .pdf_reader import Section, group_units, ocr_available, read_pdf, split_oversize
 
 IMAGE_EXT = {"png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "gif"}
 TEXT_EXT = {"txt", "md", "markdown", "rst", "log", "csv", "tsv", "json", "html", "htm"}
 OFFICE_EXT = {"docx", "pptx", "xlsx"}
-SUPPORTED_EXT = sorted({"pdf", "zip"} | IMAGE_EXT | TEXT_EXT | OFFICE_EXT)
+SUPPORTED_EXT = sorted({"pdf", "zip"} | IMAGE_EXT | TEXT_EXT | OFFICE_EXT | MEDIA_EXT)
+DOC_EXT = sorted(set(SUPPORTED_EXT) - MEDIA_EXT)       # everything the document reader handles (audio/video go through audio.py)
 LEGACY = {"doc": "docx", "ppt": "pptx", "xls": "xlsx", "rtf": "docx", "odt": "docx", "odp": "pptx", "ods": "xlsx"}
 
 MAX_ZIP_MEMBERS = 40
@@ -348,5 +350,6 @@ def read_any(name: str, data: bytes, max_pages: int | None = None, vision: Visio
             s.index = i
         info.update(sections=len(allsecs), chars=sum(len(s.text) for s in allsecs))
         return allsecs, info
-    raise ValueError(f"Unsupported file type '.{ext}'. Supported: {', '.join('.' + e for e in SUPPORTED_EXT)}. "
-                     f"(Audio/video are not supported.)")
+    if ext in MEDIA_EXT:
+        raise ValueError("Audio/video files are transcribed separately when you press Generate.")
+    raise ValueError(f"Unsupported file type '.{ext}'. Supported: {', '.join('.' + e for e in SUPPORTED_EXT)}.")

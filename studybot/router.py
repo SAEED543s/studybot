@@ -40,8 +40,10 @@ PROVIDERS = {
     "mistral": ("https://api.mistral.ai/v1", "MISTRAL_API_KEY"),
     "nvidia": ("https://integrate.api.nvidia.com/v1", "NVIDIA_API_KEY"),
     "huggingface": ("https://router.huggingface.co/v1", "HF_TOKEN"),
+    "sambanova": ("https://api.sambanova.ai/v1", "SAMBANOVA_API_KEY"),     # optional; free-tier terms not verified
 }
-DEFAULT_ORDER = ["groq", "cerebras", "gemini", "openrouter", "mistral", "nvidia", "huggingface"]
+DEFAULT_ORDER = ["groq", "cerebras", "gemini", "openrouter", "mistral", "nvidia", "sambanova", "huggingface"]
+ASR_ORDER = ["groq", "gemini", "huggingface"]                              # providers with free speech-to-text
 VISION_PROVIDERS = {"gemini"}
 
 # Preference order when discovering models (strongest instruction-followers first). Unmatched models are used last.
@@ -67,6 +69,7 @@ class Backend:
     bad_json: int = 0
     json_streak: int = 0
     fail_streak: int = 0
+    inflight: int = 0
     json_mode: bool = True
     last_error: str = ""
 
@@ -111,7 +114,7 @@ class RouterLLM:
     """Same interface as ClaudeLLM (`json(system, user, max_tokens)`), plus `avoid=` for cross-model checking."""
     supports_avoid = True
 
-    def __init__(self, backends: list[Backend], timeout: float = 90, max_wait: float = 30):
+    def __init__(self, backends: list[Backend], timeout: float = 75, max_wait: float = 30):
         self.backends = backends
         self.timeout, self.max_wait = timeout, max_wait
         self.lock = threading.RLock()
@@ -119,6 +122,8 @@ class RouterLLM:
         self.calls = 0
         self.client = httpx.Client(timeout=timeout)
         self.report: list[str] = []
+        self.keys: dict[str, tuple[str, str]] = {}      # provider -> (base url, key), for speech-to-text
+        self.asr_cool: dict[str, float] = {}
 
     # ------------------------------------------------------------------ introspection
     @property
@@ -155,6 +160,15 @@ class RouterLLM:
                     x.disabled = why
 
     def _call(self, b: Backend, system: str, user, max_tokens: int, want_json: bool) -> str:
+        with self.lock:
+            b.inflight += 1
+        try:
+            return self._call_inner(b, system, user, max_tokens, want_json)
+        finally:
+            with self.lock:
+                b.inflight -= 1
+
+    def _call_inner(self, b: Backend, system: str, user, max_tokens: int, want_json: bool) -> str:
         for _attempt in range(3):                              # a few in-place fixes (json mode / max_tokens)
             payload = {"model": b.model, "temperature": 0.2, "max_tokens": min(max_tokens, b.max_out),
                        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
@@ -229,8 +243,8 @@ class RouterLLM:
         now = time.time()
         with self.lock:
             ok = [b for b in self.backends if not b.disabled and b.cooldown_until <= now and (b.vision or not vision)]
-        if avoid:                                               # prefer a *different* model; same one only as fallback
-            ok.sort(key=lambda b: b.name == avoid)
+        # stable sort: keeps the strongest-first order, but spills over to the next model once 2 calls are in flight
+        ok.sort(key=lambda b: (b.name == avoid, b.inflight // 2))
         return ok
 
     def _soonest(self, vision: bool) -> float | None:
@@ -308,9 +322,82 @@ class RouterLLM:
         with self.lock:
             return any(b.vision and not b.disabled for b in self.backends)
 
+    # ------------------------------------------------------------------ speech-to-text (free providers)
+    def has_asr(self) -> bool:
+        return any(p in self.keys for p in ASR_ORDER)
+
+    def _asr_error(self, prov: str, r: httpx.Response) -> None:
+        code = r.status_code
+        if code in (401, 403):
+            self.asr_cool[prov] = time.time() + 3600
+        elif code in (408, 409, 425, 429) or code >= 500:
+            self.asr_cool[prov] = time.time() + 60
+        else:
+            self.asr_cool[prov] = time.time() + 300
+        raise _Skip(f"{prov} HTTP {code}: {r.text[:120]}")
+
+    def _asr_groq(self, base: str, key: str, audio: bytes, mime: str, name: str, language: str | None) -> str:
+        data = {"model": "whisper-large-v3-turbo", "response_format": "json", "temperature": "0"}
+        if language:
+            data["language"] = language
+        r = self.client.post(f"{base}/audio/transcriptions", headers={"Authorization": f"Bearer {key}"},
+                             files={"file": (name, audio, mime)}, data=data, timeout=120)
+        if r.status_code != 200:
+            self._asr_error("groq", r)
+        return str(r.json().get("text", ""))
+
+    def _asr_gemini(self, base: str, key: str, audio: bytes, mime: str, name: str, language: str | None) -> str:
+        names = [b.model for b in self.backends if b.provider == "gemini" and not b.disabled]
+        model = next((m for m in names if "flash" in m and "lite" not in m), None) or (names[0] if names else "gemini-2.5-flash")
+        native = base.removesuffix("/openai")
+        prompt = ("Transcribe this audio verbatim, in the language(s) actually spoken. Do not translate, summarise or add "
+                  "comments. Output only the transcript text. If there is no speech, output nothing.")
+        body = {"contents": [{"parts": [{"text": prompt},
+                                        {"inline_data": {"mime_type": mime, "data": base64.b64encode(audio).decode()}}]}]}
+        r = self.client.post(f"{native}/models/{model}:generateContent", json=body, headers={"x-goog-api-key": key},
+                             timeout=180)
+        if r.status_code != 200:
+            self._asr_error("gemini", r)
+        try:
+            parts = r.json()["candidates"][0]["content"]["parts"]
+        except (KeyError, IndexError, ValueError):
+            return ""
+        return "".join(p.get("text", "") for p in parts)
+
+    def _asr_huggingface(self, base: str, key: str, audio: bytes, mime: str, name: str, language: str | None) -> str:
+        root = base.removesuffix("/v1")
+        r = self.client.post(f"{root}/hf-inference/models/openai/whisper-large-v3", content=audio, timeout=180,
+                             headers={"Authorization": f"Bearer {key}", "Content-Type": mime})
+        if r.status_code != 200:
+            self._asr_error("huggingface", r)
+        return str(r.json().get("text", ""))
+
+    def transcribe(self, audio: bytes, mime: str = "audio/mpeg", name: str = "chunk.mp3", language: str | None = None) -> str:
+        """Speech-to-text with automatic failover between free providers (Groq Whisper -> Gemini -> HF Whisper)."""
+        errors = []
+        for attempt in range(2):                          # second pass after a short wait if all were rate-limited
+            for prov in ASR_ORDER:
+                if prov not in self.keys or self.asr_cool.get(prov, 0) > time.time():
+                    continue
+                base, key = self.keys[prov]
+                try:
+                    text = getattr(self, f"_asr_{prov}")(base, key, audio, mime, name, language)
+                except _Skip as e:
+                    errors.append(str(e))
+                    continue
+                except (httpx.TimeoutException, httpx.TransportError, ValueError) as e:
+                    self.asr_cool[prov] = time.time() + 30
+                    errors.append(f"{prov}: {type(e).__name__}")
+                    continue
+                return text.strip()
+            if attempt == 0:
+                time.sleep(3)
+        raise BusyError("No speech-to-text service is available right now"
+                        + (f" ({errors[-1]})" if errors else " (no Groq / Gemini / Hugging Face key configured)") + ".")
+
 
 # ---------------------------------------------------------------------------------------- construction
-def build_router(env: dict | None = None, per_provider: int = 4) -> RouterLLM:
+def build_router(env: dict | None = None, per_provider: int = 6) -> RouterLLM:
     """Build the chain from environment variables / secrets.
 
     <PROVIDER>_API_KEY            enables a provider (HF_TOKEN for Hugging Face)
@@ -319,31 +406,43 @@ def build_router(env: dict | None = None, per_provider: int = 4) -> RouterLLM:
     PROVIDER_ORDER=groq,gemini..  order of providers
     ALLOW_PAID_FALLBACK=1         also append Anthropic (ANTHROPIC_API_KEY) / OpenAI (OPENAI_API_KEY + OPENAI_MODEL)
     """
+    from concurrent.futures import ThreadPoolExecutor
     env = dict(os.environ if env is None else env)
     order = [p.strip().lower() for p in env.get("PROVIDER_ORDER", ",".join(DEFAULT_ORDER)).split(",") if p.strip()]
-    backends: list[Backend] = []
     report: list[str] = []
-    with httpx.Client() as client:
-        for prov in order:
-            if prov not in PROVIDERS:
-                continue
-            default_base, key_var = PROVIDERS[prov]
-            key = env.get(key_var, "").strip()
-            if not key:
-                report.append(f"{prov}: no key set")
-                continue
-            base = env.get(f"{prov.upper()}_BASE_URL", default_base).rstrip("/")
-            pinned = [m.strip() for m in env.get(f"{prov.upper()}_MODELS", "").split(",") if m.strip()]
-            try:
-                models = [(m, prov in VISION_PROVIDERS) for m in pinned] or \
-                    discover_models(prov, base, key, per_provider, client)
-            except Exception as e:                              # provider down at startup: skip it
-                log.warning("discovery failed for %s: %s", prov, e)
-                code = getattr(getattr(e, "response", None), "status_code", None)
-                report.append(f"{prov}: key rejected or provider unreachable ({'HTTP ' + str(code) if code else type(e).__name__})")
-                continue
-            report.append(f"{prov}: {len(models[:per_provider])} model(s) found" if models else f"{prov}: key OK but no usable model found")
-            backends += [Backend(prov, m, base, key, vision=v) for m, v in models[:per_provider]]
+    keys: dict[str, tuple[str, str]] = {}
+    jobs = []
+    for prov in order:
+        if prov not in PROVIDERS:
+            continue
+        default_base, key_var = PROVIDERS[prov]
+        key = env.get(key_var, "").strip()
+        if not key:
+            report.append(f"{prov}: no key set")
+            continue
+        base = env.get(f"{prov.upper()}_BASE_URL", default_base).rstrip("/")
+        pinned = [m.strip() for m in env.get(f"{prov.upper()}_MODELS", "").split(",") if m.strip()]
+        keys[prov] = (base, key)
+        jobs.append((prov, base, key, pinned))
+
+    def discover(job):
+        prov, base, key, pinned = job
+        try:
+            with httpx.Client() as client:
+                models = [(m, prov in VISION_PROVIDERS) for m in pinned] or discover_models(prov, base, key, per_provider, client)
+        except Exception as e:                              # provider down at startup: skip it
+            log.warning("discovery failed for %s: %s", prov, e)
+            code = getattr(getattr(e, "response", None), "status_code", None)
+            return job, [], f"{prov}: key rejected or provider unreachable ({'HTTP ' + str(code) if code else type(e).__name__})"
+        models = models[:per_provider]
+        return job, models, (f"{prov}: {len(models)} model(s) found" if models else f"{prov}: key OK but no usable model found")
+
+    backends: list[Backend] = []
+    if jobs:
+        with ThreadPoolExecutor(len(jobs)) as ex:               # all providers are asked at the same time
+            for (prov, base, key, _), models, line in ex.map(discover, jobs):
+                report.append(line)
+                backends += [Backend(prov, m, base, key, vision=v) for m, v in models]
     if env.get("ALLOW_PAID_FALLBACK") == "1":
         if env.get("ANTHROPIC_API_KEY"):
             backends.append(Backend("anthropic", env.get("ANTHROPIC_MODEL", "claude-haiku-5-5"), "", env["ANTHROPIC_API_KEY"],
@@ -352,5 +451,5 @@ def build_router(env: dict | None = None, per_provider: int = 4) -> RouterLLM:
             backends.append(Backend("openai", env["OPENAI_MODEL"], env.get("OPENAI_BASE_URL", "https://api.openai.com/v1"),
                                     env["OPENAI_API_KEY"], vision=True))
     r = RouterLLM(backends)
-    r.report = report
+    r.report, r.keys = report, keys
     return r

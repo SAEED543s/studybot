@@ -46,7 +46,7 @@ def test_readers():
     assert not any("alert" in s.text for s in read_any("a.html", f["a.html"])[0])
     assert "Transfer function" in read_any("a.png", f["a.png"])[0][0].text, "OCR failed"
     assert len(read_any("bundle.zip", f["bundle.zip"])[0]) >= 4
-    for bad, why in (("x.doc", "old format"), ("x.mp3", "Unsupported"), ("x.docx", "corrupted")):
+    for bad, why in (("x.doc", "old format"), ("x.mp3", "transcribed"), ("x.docx", "corrupted")):
         try:
             read_any(bad, b"notreal"); raise SystemExit("expected error " + bad)
         except ValueError as e:
