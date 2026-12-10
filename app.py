@@ -16,6 +16,7 @@ import streamlit.components.v1 as components
 
 from studybot import pipeline as P
 from studybot import report as RP
+from studybot import theme
 from studybot.audio import is_media, transcribe_media
 from studybot.exporter import to_anki_csv, to_json, to_markdown
 from studybot.llm import FatalLLMError
@@ -28,7 +29,9 @@ PIPE_VERSION = "4"            # bump when the pipeline changes so old cached pac
 LETTERS = "ABCD"
 
 st.set_page_config(page_title="StudyBot", page_icon="📚", layout="wide")
-st.markdown("<style>.block-container{padding-top:1.5rem}</style>", unsafe_allow_html=True)
+_stage = "working" if st.session_state.get("run") else ("results" if st.session_state.get("res") else "landing")
+_stage = st.query_params.get("preview", _stage) if st.query_params.get("preview") in ("landing", "working") else _stage   # design preview
+st.markdown(theme.backdrop(_stage), unsafe_allow_html=True)
 
 
 def cfg(name: str, default: str = "") -> str:
@@ -170,7 +173,7 @@ uid = st.session_state.setdefault("uid", uuid.uuid4().hex[:12])
 router = get_router()
 sections: list[Section] = []
 with st.sidebar:
-    st.title("📚 StudyBot")
+    st.markdown(theme.brand(), unsafe_allow_html=True)
     st.caption("Free · no sign-up · no API key")
     c1, c2, c3 = st.columns(3)
     n_mcq = c1.number_input("MCQ", 1, 12, 5, help="MCQs per section")
@@ -330,24 +333,32 @@ if go:
     options_dialog()
 
 if st.session_state.pop("run", False):
+    panel = st.empty()
+    panel.markdown(theme.working_panel(), unsafe_allow_html=True)
     try:
-        with st.spinner("Working… (free models can be slow; you can leave this tab open)"):
-            res_new = build()
+        res_new = build()
+        panel.empty()
         st.session_state["res"] = res_new
         st.session_state["doc"] = f"{profile or uid}:{res_new['_key']}"
         tracker().load_questions(st.session_state["doc"], res_new["questions"])
         st.session_state.pop("batch", None)
         st.session_state.pop("graded", None)
+        st.rerun()                                   # restart in the "results" world (new background + transition)
     except BusyError as e:
         st.warning(f"⏳ {e}")
     except FatalLLMError as e:
         st.error(f"Could not reach the AI models: {e}")
     except Exception as e:
         st.error(f"Failed: {type(e).__name__}: {e}")
+    finally:
+        panel.empty()
 
 res = st.session_state.get("res")
 if not res:
-    st.header("Upload a study file, then press Generate")
+    if _stage == "landing":
+        st.markdown(theme.hero(), unsafe_allow_html=True)
+    elif _stage == "working":
+        st.markdown(theme.working_panel(), unsafe_allow_html=True)
     st.markdown("""
 **What you get**
 - Layered summaries + cheat-sheet (formulas / definitions) + concept map
@@ -368,6 +379,7 @@ if not res:
 m = res["meta"]
 rlang = m.get("lang", "en")
 rtl_css(rlang)
+st.markdown(theme.banner(), unsafe_allow_html=True)
 k1, k2, k3, k4 = st.columns(4)
 k1.metric("Sections", m["sections"]); k2.metric("Verified questions", m["accepted"])
 k3.metric("Rejected by verifier", m["rejected"], help="Hallucinated, ambiguous or wrongly-keyed questions removed")
