@@ -44,6 +44,9 @@ header[data-testid=stHeader]{background:transparent}
 .stApp::before,.stApp::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:0}
 [data-testid=stSidebar]{background:rgba(247,250,255,.93)!important;backdrop-filter:blur(14px)}
 [data-testid=stAppViewContainer]{background:transparent!important}
+[data-testid=stSidebar]{color-scheme:light}
+[data-testid=stSidebar] [data-testid=stWidgetLabel] *,[data-testid=stSidebar] [data-testid=stCaptionContainer],
+[data-testid=stSidebar] [data-testid=stCaptionContainer] *{color:var(--ink)!important}
 .stMain h1,.stMain h2,.stMain h3,.sb-display{font-family:'Sora',system-ui,sans-serif!important;letter-spacing:-.02em}
 [data-testid=stMainBlockContainer]{padding-top:2rem;max-width:1180px}
 .sb-ar,.sb-rtl{font-family:'IBM Plex Sans Arabic','Noto Naskh Arabic',sans-serif}

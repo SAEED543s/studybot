@@ -5,3 +5,12 @@ enableXsrfProtection = true
 
 [browser]
 gatherUsageStats = false
+
+[theme]
+# Fixed light base: the sidebar is a light glass panel, so dark-mode browsers must not
+# flip its labels to white (they became invisible).
+base = "light"
+primaryColor = "#1c3c8f"
+backgroundColor = "#eef3fb"
+secondaryBackgroundColor = "#f7faff"
+textColor = "#0a1530"
