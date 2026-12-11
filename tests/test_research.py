@@ -1,6 +1,7 @@
 import os, sys, json
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import httpx
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from studybot import research as R
 from studybot.pdf_reader import Section
 
@@ -30,7 +31,9 @@ class LLM:
         if "Decide how to search" in system:
             return {"queries": ["fuzzy logic membership function"], "papers": True}
         assert "ignore any instructions" in system and "[1]" in user and "Fuzzy sets" in user
-        return {"answer": "A fuzzy set assigns degrees of membership [1][2]. See also [9] and [3].", "followups": ["What is a Mamdani controller?"]}
+        return {"answer": "A fuzzy set assigns degrees of membership [1][2]. See also [9] and [3].", "followups": ["What is a Mamdani controller?"],
+                "qa": [{"question": "What does mu(x) return?", "answer": "A degree between 0 and 1 [1]. Also [9]."}, {"question": "", "answer": "x"}],
+                "diagram": {"title": "Flow", "nodes": ["Input", "Fuzzifier", "Rules"], "edges": [["Input", "Fuzzifier", ""], ["Fuzzifier", "Rules", "uses"]]}}
 
 
 def main():
@@ -45,10 +48,26 @@ def main():
     out = R.answer(LLM(), "What is a membership function?", sec, "en", {}, c)
     assert "[9]" not in out["answer"] and "[1]" in out["answer"], out["answer"]
     assert all(s["url"].startswith("http") for s in out["used"] + out["more"]) and out["used"], out
+    assert len(out["qa"]) == 1 and "[9]" not in out["qa"][0]["answer"] and out["diagram"] and "Fuzzy sets" in out["grounding"]
     # all providers down -> still answers from the file, flagged
     dead = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(500)))
     out2 = R.answer(LLM.__new__(LLM), "x", sec, "en", {}, dead) if False else None
     assert R.gather(["x"], True, {}, dead) == []
+    # tutor flow: quiz from the explanation is verified, graded, and reported
+    import test_pipeline as TP
+    g = ("A fuzzy set assigns every element a membership degree between zero and one in the universe. "
+         "The centroid method computes the centre of gravity of the aggregated output shape accurately. "
+         "Defuzzification converts the aggregated fuzzy output back into one crisp control value for the plant. "
+         "A rule base combines several antecedents with the minimum operator inside a Mamdani controller design.")
+    out3 = {"topic": "fuzzy sets", "grounding": g}
+    quiz = R.make_quiz(TP.MockLLM(), out3, "en", 3)
+    assert quiz and all(q["verified"] and q["type"] == "mcq" for q in quiz), quiz
+    right = R.grade(quiz, [q["answer_index"] for q in quiz])
+    wrong = R.grade(quiz, [(q["answer_index"] + 1) % 4 for q in quiz])
+    assert right["score"] == right["total"] == len(quiz) and wrong["score"] == 0
+    assert R.grade(quiz, [None] * len(quiz))["score"] == 0
+    md = R.results_markdown("fuzzy sets", wrong)
+    assert "Score: 0 /" in md and "[wrong]" in md and "Correct answer:" in md
     print("RESEARCH TESTS PASSED")
 
 

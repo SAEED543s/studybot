@@ -12,7 +12,7 @@ diagram understanding when a Gemini key is set) · ZIP of these · **audio/video
 (free speech-to-text: Groq Whisper → Gemini → Hugging Face Whisper). Not supported: old .doc/.ppt/.xls (re-save as the
 new format).
 
-**Ask a question:** type something you do not understand; the site reads the relevant part of your file, searches Wikipedia, arXiv and OpenAlex (papers, with DOI), and answers with numbered sources and real links. Optional `TAVILY_API_KEY` / `BRAVE_API_KEY` add general web search.
+**Ask a question:** type something you do not understand; the site reads the relevant part of your file, searches Wikipedia, arXiv and OpenAlex (papers, with DOI), and answers with a step-by-step explanation, a diagram, a question-and-answer walkthrough, and numbered sources with real links. You can then ask for a short exam on it: each question is checked against a quote, you answer, and you get your score with your answer, the correct answer and the reason for every question (downloadable). Optional `TAVILY_API_KEY` / `BRAVE_API_KEY` add general web search.
 
 **Durable progress:** set `DATABASE_URL` (a free Supabase Postgres works) so practice progress and usage limits survive redeploys. See `SECURITY.md` for the safety measures.
 

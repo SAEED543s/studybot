@@ -24,7 +24,7 @@ from studybot.audio import is_media, transcribe_media
 from studybot.exporter import to_anki_csv, to_json, to_markdown
 from studybot.llm import FatalLLMError
 from studybot.pdf_reader import Section
-from studybot.readers import DOC_EXT, SUPPORTED_EXT, read_any
+from studybot.readers import SUPPORTED_EXT, read_any
 from studybot.router import PROVIDERS, BusyError, build_router
 from studybot.srs import Tracker
 
@@ -214,7 +214,7 @@ with st.sidebar:
                              help="PDF, Word, PowerPoint, Excel/CSV, text/Markdown/HTML, images (OCR), a ZIP of these, "
                                   "or an audio/video lecture recording (it is transcribed when you press Generate).")
     mic = st.audio_input("Or record your voice / the lecture") if router.has_asr() else None
-    exams = st.file_uploader("📝 Past exams (optional – teaches the doctor's style)",
+    exams = st.file_uploader("Past exams (optional – teaches the doctor's style)",
                              type=["pdf", "txt", "md", "docx"], accept_multiple_files=True)
 
     media: list[tuple[str, bytes]] = []
@@ -382,6 +382,11 @@ def build() -> dict:
     return res
 
 
+def reset_exam(kp: str) -> None:
+    for k in [k for k in st.session_state if k in (f"{kp}_quiz", f"{kp}_grade") or k.startswith(f"{kp}_pick")]:
+        del st.session_state[k]
+
+
 def ask_panel(kp: str, lang: str | None = None) -> None:
     """Explain something using the student's file plus Wikipedia / arXiv / OpenAlex; every link comes from a search API."""
     st.subheader("Ask a question")
@@ -405,6 +410,7 @@ def ask_panel(kp: str, lang: str | None = None) -> None:
             T.add_run(who)
             try:
                 with st.spinner("Reading your file and searching the web…"):
+                    reset_exam(kp)
                     st.session_state[f"{kp}_out"] = research.answer(
                         router, q, sections, lg, {n: cfg(n) for n in ("TAVILY_API_KEY", "BRAVE_API_KEY") if cfg(n)})
             except BusyError as e:
@@ -414,19 +420,78 @@ def ask_panel(kp: str, lang: str | None = None) -> None:
                 T.refund(who)
                 st.error(f"Could not answer: {redact(e)}")
     out = st.session_state.get(f"{kp}_out")
-    if out:
-        st.markdown(out["answer"])
-        if not out["grounded"]:
-            st.caption("No source supported this answer. Treat it with caution.")
-        links = out["used"] + out["more"]
-        if links:
-            st.markdown("**Sources**")
-            for x in links:
-                t = x["title"].replace("[", "(").replace("]", ")")
-                meta = " · ".join(v for v in (x.get("authors"), x.get("year"), x.get("venue"), x["kind"]) if v)
-                st.markdown(f"{x['n']}. [{t}]({x['url']})  \n<small>{meta}</small>", unsafe_allow_html=False)
-        if out["followups"]:
-            st.caption("You could also ask: " + " · ".join(out["followups"]))
+    if not out:
+        return
+    st.markdown(out["answer"])
+    if not out["grounded"]:
+        st.caption("No source supported this answer. Treat it with caution.")
+    if out.get("diagram"):
+        st.graphviz_chart(P.diagram_dot(out["diagram"]), width="stretch")
+        st.caption(f"{out['diagram']['title']} – drawn from the explanation above, check it against the sources.")
+    if out.get("qa"):
+        st.markdown("**Understand it step by step**")
+        for i, x in enumerate(out["qa"], 1):
+            with st.expander(f"{i}. {x['question']}", expanded=i == 1):
+                st.markdown(x["answer"])
+    links = out["used"] + out["more"]
+    if links:
+        st.markdown("**Sources**")
+        for x in links:
+            t = x["title"].replace("[", "(").replace("]", ")")
+            meta = " · ".join(v for v in (x.get("authors"), x.get("year"), x.get("venue"), x["kind"]) if v)
+            st.markdown(f"{x['n']}. [{t}]({x['url']})  \n<small>{meta}</small>", unsafe_allow_html=False)
+    if out["followups"]:
+        st.caption("You could also ask: " + " · ".join(out["followups"]))
+
+    # ---- optional exam on what was just explained
+    st.divider()
+    quiz, graded = st.session_state.get(f"{kp}_quiz"), st.session_state.get(f"{kp}_grade")
+    if not quiz:
+        st.markdown("**Want a short exam on this?** The questions come from the explanation and its sources, and each one "
+                    "is checked against a quote before you see it.")
+        if st.button("Give me an exam", key=f"{kp}_mkquiz"):
+            try:
+                with st.spinner("Writing and checking your questions…"):
+                    qz = research.make_quiz(router, out, lg if not lang else lang, 5)
+                if qz:
+                    st.session_state[f"{kp}_quiz"] = qz
+                    st.session_state.pop(f"{kp}_grade", None)
+                    st.rerun()
+                st.warning("Could not make questions that passed the checks. Try asking a more specific question.")
+            except BusyError as e:
+                st.warning(str(e))
+            except Exception as e:
+                st.error(f"Could not make the exam: {redact(e)}")
+        return
+    L = "ABCD"
+    if graded is None:
+        with st.form(f"{kp}_examform"):
+            st.markdown(f"**Exam – {len(quiz)} questions**")
+            picks = []
+            for i, q in enumerate(quiz, 1):
+                picks.append(st.radio(f"{i}. {q['question']}", range(len(q["options"])), index=None,
+                                      format_func=lambda j, q=q: f"{L[j]}. {q['options'][j]['text']}", key=f"{kp}_pick{i}"))
+            done = st.form_submit_button("Submit answers", type="primary")
+        if done:
+            st.session_state[f"{kp}_grade"] = research.grade(quiz, picks)
+            st.rerun()
+        return
+    st.markdown(f"### Your score: {graded['score']} / {graded['total']}")
+    for i, r in enumerate(graded["rows"], 1):
+        mine = f"{L[r['picked']]}. {r['options'][r['picked']]}" if r["picked"] is not None else "no answer"
+        with st.expander(f"{i}. {'Correct' if r['correct'] else 'Wrong'} – {r['question']}", expanded=not r["correct"]):
+            st.markdown(f"**Your answer:** {mine}")
+            st.markdown(f"**Correct answer:** {L[r['answer_index']]}. {r['options'][r['answer_index']]}")
+            if r["explanation"]:
+                st.markdown(r["explanation"])
+            if r["evidence"]:
+                st.caption(f"From the text: \u201c{r['evidence']}\u201d")
+    c1, c2 = st.columns(2)
+    c1.download_button("Download my results", research.results_markdown(out.get("topic", "Topic"), graded),
+                       "quiz_results.md", mime="text/markdown", key=f"{kp}_dl")
+    if c2.button("Try a new exam", key=f"{kp}_again"):
+        reset_exam(kp)
+        st.rerun()
 
 
 if go:

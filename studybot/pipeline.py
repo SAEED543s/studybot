@@ -152,7 +152,7 @@ def clean_table(t) -> dict | None:
 
 def diagram_dot(d: dict) -> str:
     lines = ["digraph G {", 'rankdir=LR; bgcolor="transparent"; node [shape=box, style="rounded,filled", fillcolor="#e8f0fe", '
-             'color="#4a6fa5", fontname="DejaVu Sans"]; edge [color="#555555", fontname="DejaVu Sans", fontsize=10];']
+             'color="#4a6fa5", fontname="DejaVu Sans"]; edge [color="#7d8fb3", fontcolor="#7d8fb3", fontname="DejaVu Sans", fontsize=10];']
     for n in d["nodes"]:
         lines.append(f"{_dq(n)};")
     for a, b, r in d["edges"]:

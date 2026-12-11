@@ -109,7 +109,8 @@ def test_discovery_and_vision():
     assert "acme/acme-big" in nx and not any(n.startswith("bad") for n in nx), nx
     assert [n for n in nx if n.startswith("zhipu")] == ["zhipu/glm-4.7-flash", "zhipu/glm-4.5-flash"], nx
     assert not any(n.startswith(("llm7", "pollinations")) for n in nx), "keyless providers must be opt-in"
-    ry = build_router({"ENABLE_KEYLESS_PROVIDERS": "1", "LLM7_BASE_URL": Fake("ok", [{"id": "deepseek-r1"}]).url})
+    _f = Fake("ok", [{"id": "deepseek-r1"}])
+    ry = build_router({"ENABLE_KEYLESS_PROVIDERS": "1", "LLM7_BASE_URL": _f.url, "POLLINATIONS_BASE_URL": _f.url})
     assert any(b.provider == "llm7" for b in ry.backends) or ry.report, ry.report
     # paid fallback only when explicitly enabled
     assert not build_router({"ANTHROPIC_API_KEY": "x"}).backends

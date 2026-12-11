@@ -82,6 +82,15 @@ class MockLLM:
                 stmt = m.group(2).strip()
                 res.append({"id": m.group(1), "choice": not stmt.startswith("NOT:"), "answerable_from_text": True})
             return {"results": res}
+        if "Decide how to search" in system:
+            return {"queries": ["membership function"], "papers": False}
+        if "patient, precise tutor" in system:
+            return {"answer": "A fuzzy set assigns every element a membership degree between zero and one in the universe of discourse.",
+                    "qa": [{"question": "What is a membership degree?", "answer": "A number between zero and one."},
+                           {"question": "Why use the centroid method?", "answer": "It computes the centre of gravity of the output shape."}],
+                    "diagram": {"title": "Fuzzy flow", "nodes": ["Input", "Fuzzifier", "Rules", "Defuzzifier"],
+                                "edges": [["Input", "Fuzzifier", ""], ["Fuzzifier", "Rules", "feeds"], ["Rules", "Defuzzifier", "output"]]},
+                    "followups": ["What is a Mamdani controller?"]}
         raise AssertionError("unknown prompt")
 
 def test_all():

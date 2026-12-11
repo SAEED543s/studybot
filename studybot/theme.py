@@ -59,6 +59,9 @@ DARK_TEXT = """
 .stMain a{color:var(--trace)!important}
 header[data-testid=stHeader] *{color:var(--chalk)!important}
 .stMain [data-testid=stAlert]{background:rgba(255,255,255,.08)!important}
+.stMain [data-testid=stExpander] details{background:rgba(255,255,255,.06)!important;border-color:rgba(255,255,255,.2)!important}
+.stMain [data-testid=stExpander] summary,.stMain [data-testid=stExpander] summary *{background:transparent!important;color:var(--chalk)!important}
+.stMain [data-testid=stForm]{border-color:rgba(255,255,255,.18)!important}
 """
 
 LANDING_BG = """
