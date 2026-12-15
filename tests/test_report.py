@@ -38,7 +38,6 @@ def main():
         if lang != "en":
             assert any("المجموعات" in p.text for p in d.paragraphs)
             assert "<w:bidi/>" in d.paragraphs[2]._p.xml or "w:bidi" in d.paragraphs[2]._p.xml
-        open(f"/tmp/claude-0/-home-claude/76047730-203d-5566-9a70-3203e24e6b1c/scratchpad/pack_{lang}.pdf", "wb").write(pdf)
     print("REPORT TESTS PASSED")
 
 

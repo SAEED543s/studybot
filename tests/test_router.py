@@ -113,8 +113,8 @@ def test_discovery_and_vision():
     ry = build_router({"ENABLE_KEYLESS_PROVIDERS": "1", "LLM7_BASE_URL": _f.url, "POLLINATIONS_BASE_URL": _f.url})
     assert any(b.provider == "llm7" for b in ry.backends) or ry.report, ry.report
     # paid fallback only when explicitly enabled
-    assert not build_router({"ANTHROPIC_API_KEY": "x"}).backends
-    assert build_router({"ANTHROPIC_API_KEY": "x", "ALLOW_PAID_FALLBACK": "1"}).backends[0].provider == "anthropic"
+    assert not build_router({"OPENAI_API_KEY": "x", "OPENAI_MODEL": "m"}).backends
+    assert build_router({"OPENAI_API_KEY": "x", "OPENAI_MODEL": "m", "ALLOW_PAID_FALLBACK": "1"}).backends[0].provider == "openai"
 
 
 def test_full_pipeline_through_router():

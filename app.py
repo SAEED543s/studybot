@@ -68,7 +68,7 @@ MAX_CONCURRENT = cfg_int("MAX_CONCURRENT_RUNS", 2000)    # generations at the sa
 MAX_AUDIO_MIN = cfg_int("MAX_AUDIO_MIN", 90)             # minutes of audio/video transcribed per generation
 
 _ENV_NAMES = ([v[1] for v in PROVIDERS.values()] + [f"{p.upper()}_{x}" for p in PROVIDERS for x in ("MODELS", "BASE_URL")]
-              + ["PROVIDER_ORDER", "ALLOW_PAID_FALLBACK", "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL", "OPENAI_API_KEY",
+              + ["PROVIDER_ORDER", "ALLOW_PAID_FALLBACK", "OPENAI_API_KEY",
                  "OPENAI_MODEL", "OPENAI_BASE_URL", "CUSTOM_PROVIDERS", "ENABLE_KEYLESS_PROVIDERS", "TAVILY_API_KEY", "BRAVE_API_KEY", "SEARCH_COUNTRY", "DISABLE_KEYLESS_WEB", "ROUTER_MAX_WAIT", "ROUTER_MAX_INFLIGHT"])
 
 

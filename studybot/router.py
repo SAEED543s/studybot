@@ -3,7 +3,7 @@
 Many free OpenAI-compatible providers (Groq, Cerebras, Gemini, OpenRouter, Mistral, NVIDIA, Hugging Face), each
 with several open models, are chained. When a model hits its rate limit / quota / outage it is put on cooldown
 and the next one answers - the visitor never notices. Models are *discovered* from each provider's /models
-endpoint (no stale hard-coded IDs). Paid providers (Anthropic, OpenAI) are only used if the owner explicitly
+endpoint (no stale hard-coded IDs). A paid OpenAI-compatible provider is only used if the owner explicitly
 enables them. Every answer must still pass the pipeline's verification, whatever model produced it.
 """
 from __future__ import annotations
@@ -123,7 +123,7 @@ def discover_models(provider: str, base: str, key: str, limit: int, client: http
 
 
 class RouterLLM:
-    """Same interface as ClaudeLLM (`json(system, user, max_tokens)`), plus `avoid=` for cross-model checking."""
+    """Implements the `LLM` protocol (`json(system, user, max_tokens)`), plus `avoid=` for cross-model checking."""
     supports_avoid = True
 
     def __init__(self, backends: list[Backend], timeout: float = 75, max_wait: float = 100, max_inflight: int = 64):
@@ -193,8 +193,6 @@ class RouterLLM:
             try:
                 with self.lock:
                     self.calls += 1
-                if b.provider == "anthropic":
-                    return self._call_anthropic(b, system, user, max_tokens)
                 r = self.client.post(f"{b.base}/chat/completions", json=payload, timeout=self.timeout,
                                      headers={"Authorization": f"Bearer {b.key}"})
             except (httpx.TimeoutException, httpx.TransportError) as e:
@@ -240,20 +238,6 @@ class RouterLLM:
             raise _Skip()
         self._cool(b, 120, "could not adapt request")
         raise _Skip()
-
-    def _call_anthropic(self, b: Backend, system: str, user, max_tokens: int) -> str:
-        import anthropic
-        c = anthropic.Anthropic(api_key=b.key)
-        try:
-            resp = c.messages.create(model=b.model, max_tokens=max_tokens, system=system,
-                                     messages=[{"role": "user", "content": user}])
-        except (anthropic.AuthenticationError, anthropic.PermissionDeniedError):
-            self._disable_provider("anthropic", "auth")
-            raise _Skip()
-        except Exception as e:
-            self._cool(b, 60, f"anthropic: {type(e).__name__}")
-            raise _Skip() from e
-        return "".join(x.text for x in resp.content if getattr(x, "type", "") == "text")
 
     def _candidates(self, avoid: str | None, vision: bool) -> list[Backend]:
         now = time.time()
@@ -433,7 +417,7 @@ def build_router(env: dict | None = None, per_provider: int = 6) -> RouterLLM:
     PROVIDER_ORDER=groq,gemini..  order of providers
     CUSTOM_PROVIDERS="name|base_url|key|models"   add any other OpenAI-compatible provider (one per line)
     ENABLE_KEYLESS_PROVIDERS=1    also use anonymous no-key services (LLM7, Pollinations) - privacy trade-off
-    ALLOW_PAID_FALLBACK=1         also append Anthropic (ANTHROPIC_API_KEY) / OpenAI (OPENAI_API_KEY + OPENAI_MODEL)
+    ALLOW_PAID_FALLBACK=1         also append an OpenAI-compatible paid model (OPENAI_API_KEY + OPENAI_MODEL)
     """
     from concurrent.futures import ThreadPoolExecutor
     env = dict(os.environ if env is None else env)
@@ -493,9 +477,6 @@ def build_router(env: dict | None = None, per_provider: int = 6) -> RouterLLM:
                 report.append(line)
                 backends += [Backend(prov, m, base, key, vision=v) for m, v in models]
     if env.get("ALLOW_PAID_FALLBACK") == "1":
-        if env.get("ANTHROPIC_API_KEY"):
-            backends.append(Backend("anthropic", env.get("ANTHROPIC_MODEL", "claude-haiku-5-5"), "", env["ANTHROPIC_API_KEY"],
-                                    vision=False))
         if env.get("OPENAI_API_KEY") and env.get("OPENAI_MODEL"):
             backends.append(Backend("openai", env["OPENAI_MODEL"], env.get("OPENAI_BASE_URL", "https://api.openai.com/v1"),
                                     env["OPENAI_API_KEY"], vision=True))
