@@ -165,6 +165,20 @@ document.getElementById('s').onclick=()=>ss&&ss.cancel();
         components.html(html_doc, height=50)
 
 
+def close_sidebar_on_phone():
+    """On phones the sidebar covers the whole screen and stays open after Generate, hiding the progress
+    and results. Close it once when work starts (no-op on wide screens)."""
+    doc = """<script>
+try{const w=window.parent; if(w.innerWidth<=820){
+  const q=()=>w.document.querySelector('[data-testid=stSidebarCollapseButton] button, [data-testid=stSidebarHeader] button');
+  let n=0; const t=setInterval(()=>{const b=q(); if(b){b.click(); clearInterval(t);} else if(++n>20) clearInterval(t);},150);}}catch(e){}
+</script>"""
+    if hasattr(st, "iframe"):
+        st.iframe(doc, height=1)
+    else:
+        components.html(doc, height=1)
+
+
 def visitor_id() -> str:
     """Best-effort visitor identity for fair-use limits (IP if available, else this browser session)."""
     try:
@@ -500,6 +514,7 @@ if go:
 if st.session_state.pop("run", False):
     panel = st.empty()
     panel.markdown(theme.working_panel(), unsafe_allow_html=True)
+    close_sidebar_on_phone()
     try:
         res_new = build()
         panel.empty()
@@ -508,6 +523,7 @@ if st.session_state.pop("run", False):
         tracker().load_questions(st.session_state["doc"], res_new["questions"])
         st.session_state.pop("batch", None)
         st.session_state.pop("graded", None)
+        st.session_state["_closeside"] = True
         st.rerun()                                   # restart in the "results" world (new background + transition)
     except BusyError as e:
         st.warning(str(e))
@@ -517,6 +533,9 @@ if st.session_state.pop("run", False):
         st.error(f"Failed: {type(e).__name__}: {redact(e)}")
     finally:
         panel.empty()
+
+if st.session_state.pop("_closeside", False):
+    close_sidebar_on_phone()
 
 res = st.session_state.get("res")
 if not res:

@@ -40,9 +40,9 @@ BASE = """
 :root{--ink:#0a1530;--cobalt:#1c3c8f;--trace:#53d8ec;--amber:#ffb340;--chalk:#e8f0ff;--paper:#eef3fb}
 .stApp{background:var(--ink)}
 header[data-testid=stHeader]{background:transparent}
-[data-testid=stAppViewContainer],[data-testid=stSidebar],[data-testid=stHeader],[data-testid=stBottom]{position:relative;z-index:2}
+[data-testid=stAppViewContainer]{position:absolute;inset:0;z-index:2}
 .stApp::before,.stApp::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:0}
-[data-testid=stSidebar]{background:rgba(247,250,255,.93)!important;backdrop-filter:blur(14px)}
+[data-testid=stSidebar]{background:rgba(247,250,255,.93)!important}
 [data-testid=stAppViewContainer]{background:transparent!important}
 [data-testid=stSidebar]{color-scheme:light}
 [data-testid=stSidebar] [data-testid=stWidgetLabel] *,[data-testid=stSidebar] [data-testid=stCaptionContainer],
@@ -104,7 +104,7 @@ RESULTS_BG = """
   radial-gradient(900px 600px at 40% 110%,rgba(28,60,143,.14),transparent 60%);
   animation:sb-drift 30s ease-in-out infinite alternate}
 @keyframes sb-drift{to{transform:translate3d(-2%,2%,0) scale(1.06)}}
-[data-testid=stMainBlockContainer]{background:rgba(255,255,255,.80);backdrop-filter:blur(10px);border-radius:20px;
+[data-testid=stMainBlockContainer]{background:rgba(255,255,255,.92);border-radius:20px;
   margin-top:1rem;padding:2rem 2.2rem;box-shadow:0 1px 0 rgba(10,21,48,.06),0 24px 60px -30px rgba(10,21,48,.35)}
 .sb-wipe{position:fixed;top:0;bottom:0;left:-40%;width:35%;z-index:50;pointer-events:none;
   background:linear-gradient(100deg,transparent,rgba(83,216,236,.45),rgba(255,179,64,.35),transparent);
