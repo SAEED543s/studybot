@@ -69,7 +69,7 @@ MAX_AUDIO_MIN = cfg_int("MAX_AUDIO_MIN", 90)             # minutes of audio/vide
 
 _ENV_NAMES = ([v[1] for v in PROVIDERS.values()] + [f"{p.upper()}_{x}" for p in PROVIDERS for x in ("MODELS", "BASE_URL")]
               + ["PROVIDER_ORDER", "ALLOW_PAID_FALLBACK", "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL", "OPENAI_API_KEY",
-                 "OPENAI_MODEL", "OPENAI_BASE_URL", "CUSTOM_PROVIDERS", "ENABLE_KEYLESS_PROVIDERS", "TAVILY_API_KEY", "BRAVE_API_KEY", "ROUTER_MAX_WAIT", "ROUTER_MAX_INFLIGHT"])
+                 "OPENAI_MODEL", "OPENAI_BASE_URL", "CUSTOM_PROVIDERS", "ENABLE_KEYLESS_PROVIDERS", "TAVILY_API_KEY", "BRAVE_API_KEY", "SEARCH_COUNTRY", "DISABLE_KEYLESS_WEB", "ROUTER_MAX_WAIT", "ROUTER_MAX_INFLIGHT"])
 
 
 @st.cache_resource(ttl=6 * 3600)           # re-discover models every 6 h (model lists change)
@@ -426,7 +426,7 @@ def ask_panel(kp: str, lang: str | None = None) -> None:
                 with st.spinner("Reading your file and searching the web…"):
                     reset_exam(kp)
                     st.session_state[f"{kp}_out"] = research.answer(
-                        router, q, sections, lg, {n: cfg(n) for n in ("TAVILY_API_KEY", "BRAVE_API_KEY") if cfg(n)})
+                        router, q, sections, lg, {n: cfg(n) for n in ("TAVILY_API_KEY", "BRAVE_API_KEY", "SEARCH_COUNTRY", "DISABLE_KEYLESS_WEB") if cfg(n)})
             except BusyError as e:
                 T.refund(who)
                 st.warning(f"{e}")

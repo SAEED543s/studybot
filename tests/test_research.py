@@ -36,7 +36,38 @@ class LLM:
                 "diagram": {"title": "Flow", "nodes": ["Input", "Fuzzifier", "Rules"], "edges": [["Input", "Fuzzifier", ""], ["Fuzzifier", "Rules", "uses"]]}}
 
 
+DDG = """<div class="result"><a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fquran.com%2F&amp;rut=x">Quran.com &amp; Tafsir</a>
+<a class="result__snippet" href="x">Read the <b>Quran</b> online.</a></div>
+<div class="result"><a class="result__a" href="javascript:alert(1)">bad</a></div>
+<div class="result"><a class="result__a" href="https://quran.ksu.edu.sa/">King Saud University Quran</a><a class="result__snippet" href="x">Recitations</a></div>"""
+
+
+def web_test():
+    seen = {}
+    def h(req):
+        seen.setdefault(req.url.host, []).append(req)
+        if "duckduckgo" in req.url.host:
+            return httpx.Response(200, text=DDG)
+        if "wikipedia" in req.url.host:
+            return httpx.Response(200, json=WIKI)
+        if "brave" in req.url.host:
+            return httpx.Response(200, json={"web": {"results": [{"title": "Brave hit", "url": "https://example.eg/", "description": "d"}]}})
+        return httpx.Response(500)
+    c = httpx.Client(transport=httpx.MockTransport(h))
+    r = R.parse_ddg(DDG)
+    assert [x["url"] for x in r] == ["https://quran.com/", "https://quran.ksu.edu.sa/"] and r[0]["title"] == "Quran.com & Tafsir", r
+    srcs = R.gather(["القرآن الكريم"], False, {}, c, "ar", web_first=True)
+    assert srcs[0]["kind"] == "web" and "quran.com" in srcs[0]["url"], srcs[:2]
+    assert any(q.url.host == "ar.wikipedia.org" for q in seen["ar.wikipedia.org"]) and "arxiv" not in "".join(seen)
+    assert seen["html.duckduckgo.com"][0].content.decode().count("kl=xa-ar") == 1
+    seen.clear()
+    R.gather(["quran"], False, {"BRAVE_API_KEY": "k", "SEARCH_COUNTRY": "EG"}, c, "ar")
+    q = seen["api.search.brave.com"][0].url.params
+    assert q["country"] == "EG" and q["search_lang"] == "ar" and "html.duckduckgo.com" not in seen, (q, list(seen))
+
+
 def main():
+    web_test()
     c = httpx.Client(transport=httpx.MockTransport(handler))
     srcs = R.gather(["fuzzy"], True, {}, c)
     urls = [s["url"] for s in srcs]
