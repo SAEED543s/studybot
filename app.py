@@ -16,6 +16,7 @@ from pathlib import Path
 import streamlit as st
 import streamlit.components.v1 as components
 
+from studybot import admin
 from studybot import pipeline as P
 from studybot import report as RP
 from studybot import research
@@ -34,7 +35,9 @@ LETTERS = "ABCD"
 st.set_page_config(page_title="StudyBot", page_icon="📚", layout="wide")
 _stage = "working" if st.session_state.get("run") else ("results" if st.session_state.get("res") else "landing")
 _stage = st.query_params.get("preview", _stage) if st.query_params.get("preview") in ("landing", "working") else _stage   # design preview
-st.markdown(theme.backdrop(_stage), unsafe_allow_html=True)
+_admin = "admin" in st.query_params                      # owner dashboard (password protected)
+if not _admin:
+    st.markdown(theme.backdrop(_stage), unsafe_allow_html=True)
 
 
 def cfg(name: str, default: str = "") -> str:
@@ -191,6 +194,19 @@ def visitor_id() -> str:
     return st.session_state["uid"]
 
 
+def track(kind: str, detail: str = "") -> None:
+    """Anonymous usage event for the owner dashboard (hashed visitor, random session id; never file content)."""
+    try:
+        tracker().log(visitor_id(), st.session_state.get("uid", ""), kind, detail)
+    except Exception:
+        pass
+
+
+def dl_button(label: str, data, name: str, mime: str, kind: str, **kw) -> None:
+    """download_button that also counts the download."""
+    st.download_button(label, data, name, mime=mime, on_click=lambda: track("dl_" + kind), **kw)
+
+
 def loc(s: dict) -> str:
     a, b = s["pages"]
     u = s.get("unit", "p.")
@@ -214,6 +230,16 @@ if APP_PASSWORD and not st.session_state.get("authed"):
 # ------------------------------------------------------------------ sidebar
 uid = st.session_state.setdefault("uid", uuid.uuid4().hex[:12])
 router = get_router()
+if _admin:
+    admin.page(tracker(), router, cfg("ADMIN_PASSWORD"), visitor_id())
+    st.stop()
+if not st.session_state.get("_seen"):                  # one "visit" per browser session
+    st.session_state["_seen"] = True
+    try:
+        _ua = st.context.headers.get("User-Agent", "")
+    except Exception:
+        _ua = ""
+    track("visit", ("mobile" if re.search(r"Mobi|Android|iPhone|iPad", _ua) else "desktop"))
 sections: list[Section] = []
 with st.sidebar:
     st.markdown(theme.brand(), unsafe_allow_html=True)
@@ -344,6 +370,7 @@ def build() -> dict:
         try:
             res = json.loads(cached.read_text("utf-8"))
             st.toast("Loaded from cache")
+            track("run_cached")
             return res | {"_key": key}
         except (OSError, ValueError):
             pass                                   # corrupt cache file: just regenerate
@@ -372,7 +399,8 @@ def build() -> dict:
             bar.empty()
             raise BusyError("Many people are generating packs right now. Please try again in a couple of minutes.")
     T.add_run(who)
-    ok = False
+    track("run", f"{lang}/{'visual' if visual else 'plain'}/{'media' if media else 'docs'}")
+    t0, ok = time.time(), False
     try:
         todo = sections[:n_sec]
         if media:
@@ -384,6 +412,9 @@ def build() -> dict:
         res = P.run(router, todo, lang=lang, n_mcq=n_mcq, n_open=n_open, n_tf=n_tf, exam_text=exam_text, workers=workers_for(n_active),
                     visual=visual, progress=lambda p, m: bar.progress(min(max(p, 0.1), 1.0), text=m))
         ok = True
+    except Exception as e:
+        track("run_fail", type(e).__name__)
+        raise
     finally:
         g.release()
         with act["lock"]:
@@ -391,6 +422,7 @@ def build() -> dict:
         bar.empty()
         if not ok:
             T.refund(who)                                 # a failed run must not cost the visitor a generation
+    track("run_ok", f"{int(time.time() - t0)}s")
     cached.write_text(json.dumps(res, ensure_ascii=False), "utf-8")
     res["_key"] = key
     return res
@@ -422,6 +454,7 @@ def ask_panel(kp: str, lang: str | None = None) -> None:
             st.warning(f"You've used today's {ASK_DAILY} questions. Come back tomorrow.")
         else:
             T.add_run(who)
+            track("ask")
             try:
                 with st.spinner("Reading your file and searching the web…"):
                     reset_exam(kp)
@@ -432,6 +465,7 @@ def ask_panel(kp: str, lang: str | None = None) -> None:
                 st.warning(f"{e}")
             except Exception as e:
                 T.refund(who)
+                track("ask_fail", type(e).__name__)
                 st.error(f"Could not answer: {redact(e)}")
     out = st.session_state.get(f"{kp}_out")
     if not out:
@@ -468,6 +502,7 @@ def ask_panel(kp: str, lang: str | None = None) -> None:
                 with st.spinner("Writing and checking your questions…"):
                     qz = research.make_quiz(router, out, lg if not lang else lang, 5)
                 if qz:
+                    track("exam")
                     st.session_state[f"{kp}_quiz"] = qz
                     st.session_state.pop(f"{kp}_grade", None)
                     st.rerun()
@@ -488,6 +523,7 @@ def ask_panel(kp: str, lang: str | None = None) -> None:
             done = st.form_submit_button("Submit answers", type="primary")
         if done:
             st.session_state[f"{kp}_grade"] = research.grade(quiz, picks)
+            track("exam_done")
             st.rerun()
         return
     st.markdown(f"### Your score: {graded['score']} / {graded['total']}")
@@ -502,7 +538,7 @@ def ask_panel(kp: str, lang: str | None = None) -> None:
                 st.caption(f"From the text: \u201c{r['evidence']}\u201d")
     c1, c2 = st.columns(2)
     c1.download_button("Download my results", research.results_markdown(out.get("topic", "Topic"), graded),
-                       "quiz_results.md", mime="text/markdown", key=f"{kp}_dl")
+                       "quiz_results.md", mime="text/markdown", key=f"{kp}_dl", on_click=lambda: track("dl_exam"))
     if c2.button("Try a new exam", key=f"{kp}_again"):
         reset_exam(kp)
         st.rerun()
@@ -706,14 +742,13 @@ with tabs[6]:
         with col:
             if label in want or st.session_state.get(f"want_{ext}"):
                 try:
-                    st.download_button(f"{label} study pack", mk(res["_key"], rlang, res), f"study_pack.{ext}", mime=mime,
-                                       type="primary")
+                    dl_button(f"{label} study pack", mk(res["_key"], rlang, res), f"study_pack.{ext}", mime, ext, type="primary")
                 except Exception as e:
                     st.error(f"{label} export failed: {e}")
             elif st.button(f"Make {label} version"):
                 st.session_state[f"want_{ext}"] = True
                 st.rerun()
-    st.download_button("Printable web page (HTML)", RP.to_html(res, rlang), "study_pack.html", mime="text/html")
-    st.download_button("Markdown revision pack", to_markdown(res), "study_pack.md", mime="text/markdown")
-    st.download_button("Anki CSV (import into Anki)", to_anki_csv(res), "anki_cards.csv", mime="text/csv")
-    st.download_button("Raw JSON", to_json(res), "study_pack.json", mime="application/json")
+    dl_button("Printable web page (HTML)", RP.to_html(res, rlang), "study_pack.html", "text/html", "html")
+    dl_button("Markdown revision pack", to_markdown(res), "study_pack.md", "text/markdown", "markdown")
+    dl_button("Anki CSV (import into Anki)", to_anki_csv(res), "anki_cards.csv", "text/csv", "anki")
+    dl_button("Raw JSON", to_json(res), "study_pack.json", "application/json", "json")

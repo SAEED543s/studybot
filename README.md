@@ -117,6 +117,12 @@ sequenceDiagram
 | `studybot/srs.py` | Practice progress and usage counters (SQLite or Postgres) |
 | `tests/` | Offline unit, load and browser tests (fake providers, no keys) |
 
+## Owner dashboard
+Open `<your app url>/?admin=1` and enter the `ADMIN_PASSWORD` you set in Secrets. It shows unique visitors, visits, who is online now,
+the growth curve, packs made and failed, questions asked, exams taken, file downloads (PDF, Word, ...), busy hours, devices, failure causes
+and site health (models ready per provider). Only anonymous events are stored (a hash of the network address, a random session id, an event
+name), never file contents. Set `DATABASE_URL` so the numbers survive restarts. Five wrong passwords lock the page for 15 minutes.
+
 ## Run locally
 ```bash
 pip install -r requirements.txt

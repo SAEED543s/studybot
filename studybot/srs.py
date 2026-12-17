@@ -56,6 +56,8 @@ SCHEMA = [
     """CREATE TABLE IF NOT EXISTS stats(doc TEXT, concept TEXT, attempts INTEGER DEFAULT 0, correct INTEGER DEFAULT 0,
        PRIMARY KEY(doc, concept))""",
     """CREATE TABLE IF NOT EXISTS usage(day TEXT, who TEXT, runs INTEGER DEFAULT 0, PRIMARY KEY(day, who))""",
+    """CREATE TABLE IF NOT EXISTS events(ts DOUBLE PRECISION, who TEXT, sid TEXT, kind TEXT, detail TEXT)""",
+    """CREATE INDEX IF NOT EXISTS events_ts ON events(ts)""",
 ]
 
 
@@ -80,6 +82,24 @@ class Tracker:
             for stmt in SCHEMA:
                 self.db.execute(stmt)
             self.db.commit()
+
+    # -- analytics (owner dashboard): anonymous events only - hashed visitor, random session id, no file content -----
+    def log(self, who: str, sid: str, kind: str, detail: str = "") -> None:
+        try:
+            with self.lock:
+                self.db.execute("INSERT INTO events(ts, who, sid, kind, detail) VALUES(?,?,?,?,?)",
+                                (time.time(), who, sid, kind, detail[:80]))
+                self.db.commit()
+        except Exception:                      # statistics must never break the app
+            pass
+
+    def events_since(self, ts: float) -> list[tuple]:
+        with self.lock:
+            return list(self.db.execute("SELECT ts, who, sid, kind, detail FROM events WHERE ts>=? ORDER BY ts", (ts,)).fetchall())
+
+    def events_count(self) -> int:
+        with self.lock:
+            return self.db.execute("SELECT COUNT(*) FROM events").fetchone()[0]
 
     # -- fair-use guard: free model quota is shared by every visitor ---------------------------
     def runs_today(self, who: str | None = None) -> int:
