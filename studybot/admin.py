@@ -5,6 +5,7 @@ Protected by the ADMIN_PASSWORD secret; without it the page stays locked."""
 from __future__ import annotations
 
 import hmac
+import html
 import math
 import time
 from collections import Counter
@@ -31,6 +32,9 @@ def login(password: str, who: str) -> bool:
     st.title("StudyBot owner dashboard")
     if not password:
         st.info("Set `ADMIN_PASSWORD` in the app secrets to unlock this page.")
+        return False
+    if len(password) < 10:
+        st.error("`ADMIN_PASSWORD` is too short. Use at least 10 characters (a long phrase is best).")
         return False
     if _locked(who):
         st.error("Too many wrong attempts. Try again in 15 minutes.")
@@ -143,7 +147,7 @@ def show(ch, **kw) -> None:
 
 
 def card(label: str, value, sub: str = "", color: str = CY) -> str:
-    return f'<div class="kpi" style="--c:{color}"><div class="l">{label}</div><div class="v">{value}</div><div class="s">{sub}&nbsp;</div></div>'
+    return f'<div class="kpi" style="--c:{color}"><div class="l">{html.escape(str(label))}</div><div class="v">{value}</div><div class="s">{html.escape(str(sub))}&nbsp;</div></div>'
 
 
 def heading(t: str) -> None:
@@ -170,7 +174,7 @@ def legend_html(series: pd.Series) -> str:
     tot = max(int(series.sum()), 1)
     rows = "".join(f'<div style="display:flex;align-items:center;gap:8px;margin:3px 0;font-size:.82rem;color:{TEXT}">'
                    f'<span style="width:10px;height:10px;border-radius:50%;background:{PALETTE[i % len(PALETTE)]};flex:none"></span>'
-                   f'<span style="flex:1">{lab}</span><span style="color:{MUTED}">{int(v)} &middot; {round(100 * v / tot)}%</span></div>'
+                   f'<span style="flex:1">{html.escape(str(lab))}</span><span style="color:{MUTED}">{int(v)} &middot; {round(100 * v / tot)}%</span></div>'
                    for i, (lab, v) in enumerate(series.items()))
     return f'<div style="max-width:330px">{rows}</div>'
 

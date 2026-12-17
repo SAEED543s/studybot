@@ -16,6 +16,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Callable
 
 from .llm import LLM, FatalLLMError
+from .safety import scrub
 from .pdf_reader import Section
 
 Progress = Callable[[float, str], None]
@@ -58,7 +59,7 @@ def jaccard(a: str, b: str) -> float:
 
 
 def qid(text: str) -> str:
-    return hashlib.md5(text.strip().lower().encode()).hexdigest()[:10]
+    return hashlib.md5(text.strip().lower().encode(), usedforsecurity=False).hexdigest()[:10]
 
 
 def _as_list(x) -> list:
@@ -531,7 +532,7 @@ def run(llm: LLM, sections: list[Section], *, lang: str = "en", n_mcq: int = 6, 
     if total and not all_q and not concepts:
         raise RuntimeError("Nothing could be generated. First error: " + (errors[0] if errors else "unknown"))
     prog(1.0, "Done")
-    return {
+    return scrub({
         "meta": {"sections": total, "lang": lang, "llm_calls": getattr(llm, "calls", None),
                  "generated": len(all_q), "accepted": len(accepted), "rejected": len(rejected),
                  "had_exam_style": bool(exam_profile), "visual": visual, "errors": errors},
@@ -539,4 +540,4 @@ def run(llm: LLM, sections: list[Section], *, lang: str = "en", n_mcq: int = 6, 
         "cheat_sheet": cheat_sheet(concepts), "topics": topics, "exam_profile": exam_profile,
         "questions": accepted, "rejected": rejected,
         "expected": [q for q in accepted if q["type"] in ("short", "essay", "calculation")][:25],
-    }
+    })

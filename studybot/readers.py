@@ -62,6 +62,7 @@ def _ocr_image_bytes(blob: bytes) -> str:
     try:
         import pytesseract
         from PIL import Image
+        Image.MAX_IMAGE_PIXELS = 40_000_000          # decompression-bomb guard (error above 2x this)
         img = Image.open(io.BytesIO(blob))
         img.load()
         if img.mode not in ("RGB", "L"):

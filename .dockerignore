@@ -2,3 +2,6 @@
 *.db
 .git
 tests
+.env
+.streamlit/secrets.toml
+__pycache__

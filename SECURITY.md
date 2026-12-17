@@ -13,6 +13,7 @@ What the site does to stay safe and stay up. No site can promise it is unhackabl
 - API keys live only in Streamlit Secrets / environment variables, never in the repo (`.gitignore` covers `secrets.toml`).
 - Provider error text is passed through a redactor before it is shown, because some providers echo part of the key.
 - Rotate any key that was ever pasted into a chat or an issue.
+- The Docker image runs as a non-root user (the mounted `/data` volume must be writable by uid 10001).
 
 ## Injection and XSS
 - AI output is rendered as Markdown with HTML disabled. The only raw HTML on the page is static theme markup.
@@ -21,6 +22,19 @@ What the site does to stay safe and stay up. No site can promise it is unhackabl
 - Search results are treated as untrusted data; links shown to the user come from the search APIs, never from the model.
 - Text inside an uploaded file may try to instruct the model. Every question must carry a verbatim quote from the file
   (checked in code) and MCQs are re-solved by a second model, so injected instructions cannot add facts silently.
+
+## Output scrubbing (prompt-injection and data-leak defence)
+- Every piece of model-written text passes through `studybot/safety.py` before it is shown: Markdown images and raw HTML are removed
+  (an image URL could carry the student's text to another server), reference-style links are dropped, and a Markdown link survives only
+  if its address came from a real search result. In web-researched answers, plain URLs that did not come from a search result are removed too.
+- Search-result URLs are validated (http/https only) and brackets/parentheses are percent-encoded so a crafted address cannot break
+  out of a Markdown link and add a fake one.
+- Visitors never see stack traces or file paths (`client.showErrorDetails`), and developer menu items are hidden (`toolbarMode`).
+- XSRF protection is on. All SQL is parameterized. Dependencies are checked with `pip-audit` (no known vulnerabilities at the last check).
+
+## Owner dashboard
+- `<app url>/?admin=1` is locked behind `ADMIN_PASSWORD` (at least 10 characters; constant-time comparison; five wrong tries lock that visitor for
+  15 minutes). Without the secret the page stays locked. Stored events are anonymous: a hash of the network address, a random session id, an event name.
 
 ## Abuse and load
 - No daily limits by default: the site is meant to keep working for everyone. Optional caps exist (`VISITOR_DAILY_RUNS`,

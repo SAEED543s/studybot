@@ -16,6 +16,7 @@ import httpx
 import random
 
 from .pdf_reader import Section
+from .safety import safe_url, scrub, scrub_text
 from .pipeline import LANGS, ask, clean_diagram, generate_for_section, verify_section
 
 UA = {"User-Agent": "StudyBot/1.0 (educational study tool; https://github.com/SAEED543s/studybot)"}
@@ -30,8 +31,7 @@ def _clean(t: str, n: int) -> str:
 
 
 def _safe_url(u: str) -> str:
-    u = (u or "").strip()
-    return u if re.match(r"^https?://[^\s<>\"']+$", u) else ""
+    return safe_url(u)
 
 
 def _src(kind, title, url, snippet, year="", authors="") -> dict | None:
@@ -274,18 +274,19 @@ def answer(llm, question: str, sections=None, lang: str = "en", env: dict | None
                      for i, s in enumerate(sources, 1)) or "(no external sources were found)"
     d = ask(llm, WRITE_SYS.format(lang=LANGS.get(lang, LANGS["en"])), WRITE_USER.format(q=question, ctx=ctx, sources=srcs),
             2600, ("answer",))
-    text = str(d.get("answer", "")).strip()
+    allow = {x["url"] for x in sources}                      # the only links the model may keep: real search results
+    text = scrub_text(str(d.get("answer", "")).strip(), allow, True)
     cited = sorted({int(n) for n in re.findall(r"\[(\d{1,2})\]", text) if 1 <= int(n) <= len(sources)})
     text = re.sub(r"\[(\d{1,2})\]", lambda m: m.group(0) if 1 <= int(m.group(1)) <= len(sources) else "", text)
     used = [sources[i - 1] | {"n": i} for i in cited]
     more = [s | {"n": i} for i, s in enumerate(sources, 1) if i not in cited][:4]
-    cite = lambda t: re.sub(r"\[(\d{1,2})\]", lambda m: m.group(0) if 1 <= int(m.group(1)) <= len(sources) else "", str(t)).strip()
+    cite = lambda t: scrub_text(re.sub(r"\[(\d{1,2})\]", lambda m: m.group(0) if 1 <= int(m.group(1)) <= len(sources) else "", str(t)).strip(), allow, True)
     qa = [{"question": _clean(x.get("question", ""), 300), "answer": cite(x.get("answer", ""))[:1500]}
           for x in d.get("qa", []) if isinstance(x, dict) and str(x.get("question", "")).strip() and str(x.get("answer", "")).strip()][:6]
     grounding = "\n\n".join([text] + [f"{x['question']} {x['answer']}" for x in qa] + [ctx] + [x["snippet"] for x in sources])
     return {"answer": text, "qa": qa, "diagram": clean_diagram(d.get("diagram")), "grounding": grounding[:12000],
             "topic": question[:120], "used": used, "more": more, "queries": queries,
-            "followups": [_clean(str(x), 140) for x in d.get("followups", [])[:3] if str(x).strip()],
+            "followups": [scrub_text(_clean(str(x), 140)) for x in d.get("followups", [])[:3] if str(x).strip()],
             "grounded": bool(cited) or ctx != "(none uploaded)"}
 
 
@@ -297,7 +298,7 @@ def make_quiz(llm, out: dict, lang: str = "en", n: int = 5) -> list[dict]:
           "concepts": [], "failed": True}
     qs = generate_for_section(llm, sec, an, lang, n, 0, 0, None, random.Random(len(out["grounding"])))
     qs = [q for q in verify_section(llm, sec, qs) if q.get("verified") and q["type"] == "mcq"]
-    return qs[:n]
+    return scrub(qs[:n], set(), True)
 
 
 def grade(quiz: list[dict], picks: list[int | None]) -> dict:
